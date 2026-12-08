@@ -161,6 +161,34 @@ suite("postgres live", () => {
     }
   }, 15_000);
 
+  it("survives an idle connection being terminated, and reports it", async () => {
+    // A Postgres restart or a failover kills connections the pool is holding
+    // idle. `pg.Pool` emits `error` for each, and an `error` event with no
+    // listener is thrown: the process died for a connection it was not using.
+    // The pool is created inside cairnq, so no caller could add the listener.
+    const errors: { err: unknown; phase: string }[] = [];
+    const worker = Worker.postgres(LIVE_DSN, {
+      pollIntervalMs: 50,
+      onError: (err, info) => errors.push({ err, phase: info.phase }),
+    });
+    worker.task("ping", () => ({ pong: true }));
+    const result = await worker.background(async () => {
+      expect(await client.call("ping", {}, { timeoutMs: 8_000 })).toEqual({ pong: true });
+      // Everyone on this database but the session asking: the worker's idle
+      // pooled connections and its LISTEN connection, plus the test client's.
+      await admin.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity " +
+          "where datname = current_database() and pid <> pg_backend_pid()",
+      );
+      await waitFor(() => errors.some((e) => e.phase === "connection"), 5_000);
+      // The pool replaces what it lost: the same worker still does work.
+      return client.call("ping", {}, { timeoutMs: 8_000 });
+    });
+
+    expect(result).toEqual({ pong: true });
+    expect(errors.some((e) => e.phase === "connection")).toBe(true);
+  }, 30_000);
+
   it("runs a worker end-to-end over postgres", async () => {
     const worker = Worker.postgres(LIVE_DSN, { queues: ["default"], pollIntervalMs: 50 });
     worker.task("sum", async (_ctx, p) => ({ sum: p.a + p.b }));

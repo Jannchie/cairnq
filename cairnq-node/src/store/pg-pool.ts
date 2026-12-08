@@ -74,7 +74,17 @@ const PLAIN_IDENT = /^[A-Za-z_][A-Za-z0-9_$]*$/;
  */
 export async function createPoolExecutor(
   dsn: string,
-  opts: { max?: number; schema?: string } = {},
+  opts: {
+    max?: number;
+    schema?: string;
+    /**
+     * Called when an idle pooled connection fails — the server restarted, a
+     * failover moved the primary, a proxy dropped the socket. The pool has
+     * already discarded that connection and will open another when it needs
+     * one, so there is nothing to recover; this is for the log. Must not throw.
+     */
+    onError?: (err: unknown) => void;
+  } = {},
 ): Promise<PgExecutor> {
   const pg = await loadPg();
   const schema = opts.schema;
@@ -85,6 +95,18 @@ export async function createPoolExecutor(
     );
   }
   const pool = new pg.Pool({ connectionString: dsn, max: opts.max });
+  // Always, whether or not anyone asked to hear about it: `pg.Pool` emits
+  // `error` for a connection that fails while idle, and an `error` event nobody
+  // listens for is thrown — a Postgres restart then takes down every process
+  // holding a pool, for a connection none of them was using. The pool is local
+  // to this function, so no caller could attach the listener themselves.
+  pool.on("error", (err) => {
+    try {
+      opts.onError?.(err);
+    } catch {
+      // A reporting hook must never be what takes the process down instead.
+    }
+  });
   if (schema) {
     // Queued on the connection before it is handed out, so every statement this
     // pool ever runs — migrations included — resolves in the right schema.

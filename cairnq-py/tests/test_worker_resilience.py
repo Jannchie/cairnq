@@ -17,7 +17,7 @@ from cairnq import Worker
 from cairnq.errors import LostLease
 from cairnq.store.sqlite import SQLiteStore
 
-from .helpers import wait_for
+from .helpers import all_terminal, wait_for
 
 
 async def test_store_error_while_finalizing_is_reported_not_swallowed(client, db_path):
@@ -244,3 +244,156 @@ async def test_ctx_writes_short_circuit_once_the_lease_is_lost():
         await ctx.progress(0.5)
     with pytest.raises(LostLease):
         await ctx.heartbeat()
+
+
+# ------------------------------------------------------------ on_error itself
+# The hook is called inside a guard that swallows whatever it raises, so a hook
+# that cannot be called at all used to fail on every report and say nothing: a
+# worker whose claims were failing looked exactly like an idle one.
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [lambda error: None, lambda: None, lambda exc, info, extra: None],
+    ids=["one-argument", "no-arguments", "three-required"],
+)
+def test_on_error_with_the_wrong_arity_is_rejected_at_construction(db_path, hook):
+    """`Retention.on_error` takes one argument, which makes the one-argument
+    lambda the natural mistake. It is a static fact about the callable, so it is
+    refused where the worker is built rather than swallowed on every call."""
+    with pytest.raises(TypeError, match=r"on_error\(exc, info\)"):
+        Worker.sqlite(db_path, on_error=hook)
+
+
+def test_on_error_accepts_every_shape_that_takes_two_arguments(db_path):
+    import functools
+
+    class Reporter:
+        def report(self, exc, info):
+            pass
+
+    def with_default(exc, info=None):
+        pass
+
+    def variadic(*args, **kwargs):
+        pass
+
+    def three(tag, exc, info):
+        pass
+
+    for hook in (
+        lambda exc, info: None,
+        with_default,
+        variadic,
+        Reporter().report,
+        functools.partial(three, "worker-1"),
+    ):
+        Worker.sqlite(db_path, on_error=hook)
+
+
+async def test_a_raising_on_error_is_logged_once_and_the_worker_carries_on(
+    client, db_path, caplog
+):
+    store = SQLiteStore(db_path)
+    await store.connect()
+    real_complete = store.complete
+    failures = 0
+
+    async def flaky(**kwargs):
+        nonlocal failures
+        if failures < 2:
+            failures += 1
+            raise RuntimeError("disk I/O error")
+        return await real_complete(**kwargs)
+
+    store.complete = flaky
+
+    def hook(exc, info):
+        raise KeyError("the hook has a bug of its own")
+
+    worker = Worker(store, ["default"], poll_interval_ms=20, on_error=hook)
+
+    @worker.task("job")
+    async def job(ctx):
+        return {"ok": True}
+
+    with caplog.at_level("ERROR", logger="cairnq"):
+        async with worker.background():
+            ids = [(await client.submit("job", {})).id for _ in range(3)]
+            await wait_for(lambda: _status(client, ids[-1], "succeeded"))
+    await store.close()
+
+    logged = [r for r in caplog.records if r.name == "cairnq"]
+    assert len(logged) == 1, "a broken hook fails every time; it is logged once"
+    # Both halves: what the hook was handed, and what the hook itself raised.
+    assert "disk I/O error" in logged[0].getMessage()
+    assert logged[0].exc_info is not None and logged[0].exc_info[0] is KeyError
+    assert (await client.get(ids[-1])).status == "succeeded"
+
+
+async def _status(client, task_id: str, status: str) -> bool:
+    return (await client.get(task_id)).status == status
+
+
+# -------------------------------------------------- a handler's CancelledError
+# CancelledError is a BaseException, so it passed every `except Exception` on
+# the way out of a call: the task was neither failed nor completed, nothing was
+# reported, and it sat `running` until its lease expired — burning an attempt
+# and surfacing as `lease_expired` with no trace of what happened.
+
+
+@pytest.mark.parametrize("max_run_ms", [None, 5_000], ids=["no-ceiling", "max_run_ms"])
+async def test_a_handlers_own_cancelled_error_fails_the_task_retryably(
+    client, db_path, max_run_ms
+):
+    worker = Worker.sqlite(
+        db_path,
+        poll_interval_ms=20,
+        lease_ms=60_000,
+        retry_backoff_ms=0,
+        max_run_ms=max_run_ms,
+    )
+    attempts = 0
+
+    @worker.task("job")
+    async def job(ctx):
+        nonlocal attempts
+        attempts += 1
+        child = asyncio.ensure_future(asyncio.sleep(10))
+        child.cancel()
+        await child  # raises CancelledError; the worker cancelled nothing
+
+    @worker.task("after")
+    async def after(ctx):
+        return {"ok": True}
+
+    async with worker.background():
+        task = await client.submit("job", {}, max_attempts=2)
+        await wait_for(lambda: _status(client, task.id, "failed"))
+        # The slot came back: the call ended, rather than hanging on a lease.
+        later = await client.submit("after", {})
+        await wait_for(lambda: _status(client, later.id, "succeeded"))
+
+    final = await client.get(task.id)
+    # Well inside the 60s lease: these attempts were settled, not recovered.
+    assert final.status == "failed"
+    assert attempts == 2 and final.attempt == 2
+    assert final.error["type"] == "CancelledError"
+    assert final.error["code"] == "handler_error"
+    assert (await client.get(later.id)).status == "succeeded"
+
+
+async def test_a_batch_handlers_cancelled_error_fails_every_task_it_left(client, db_path):
+    worker = Worker.sqlite(db_path, poll_interval_ms=20, lease_ms=60_000)
+
+    @worker.task("embed", batch=4)
+    async def embed(items):
+        await items[0].succeed({"done": True})
+        raise asyncio.CancelledError
+
+    ids = [(await client.submit("embed", {}, max_attempts=1)).id for _ in range(3)]
+    async with worker.background():
+        await wait_for(lambda: all_terminal(client, ids))
+
+    statuses = sorted([(await client.get(i)).status for i in ids])
+    assert statuses == ["failed", "failed", "succeeded"]

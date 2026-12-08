@@ -204,7 +204,11 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   case nothing can save — keep synchronous work off the loop.
 - **Worker errors are silent unless you ask.** `on_error` / `onError` reports what
   the run loop survived (a claim that threw, a store write that failed while
-  finalizing). Task *failures* go to the DB; these do not.
+  finalizing). Task *failures* go to the DB; these do not. The hook takes two
+  arguments, `(exc, info)` with `info["phase"]` and, for a task, `info["task_id"]`
+  — unlike `Retention`'s one-argument `on_error`. Python rejects any other arity
+  when the worker is built; a hook that raises is logged once to the `cairnq`
+  logger.
 - **No in-DB auth.** Any process that can open the store has full access.
 
 ## SQLite vs Postgres

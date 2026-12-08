@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import logging
 import signal
 from collections import defaultdict
 from collections.abc import Awaitable
@@ -44,8 +45,57 @@ OnError = Callable[[BaseException, dict[str, Any]], None]
 CLAIM_ERROR_BACKOFF_S = 0.25
 
 
+_log = logging.getLogger("cairnq")
+
+
 class _AttemptTimeout(Exception):
     """Internal: an attempt outran max_run_ms and was abandoned."""
+
+
+class _HandlerCancelled(Exception):
+    """Internal: the handler ended in a CancelledError nobody sent it.
+
+    A handler that awaits something which gets cancelled — a child task, a
+    future, an anyio cancel scope leaking out — raises CancelledError without
+    the worker having cancelled anything. That is a BaseException, so it used to
+    pass every `except Exception` on the way out and leave the task `running`
+    with nothing recorded, to be redelivered only when its lease expired. It is
+    a handler failure like any other and is recorded as one."""
+
+
+def _cancelled_envelope(name: str) -> dict[str, Any]:
+    return error_envelope(
+        type="CancelledError",
+        code="handler_error",
+        message=f"handler for {name!r} raised CancelledError: something it awaited "
+        "was cancelled",
+        retryable=True,
+    )
+
+
+def _check_on_error(on_error: Any) -> None:
+    """Refuse an `on_error` that cannot be called as `on_error(exc, info)`.
+
+    The hook is called from inside a guard that swallows whatever it raises — a
+    reporting hook must not take the worker down — so a hook with the wrong
+    arity fails on every call and reports nothing, ever: the one place an
+    operator would learn the worker is limping stays empty. `Retention.on_error`
+    takes one argument, which is what makes a one-argument lambda an easy
+    mistake here. The signature is static, so say so once, at construction."""
+    if not callable(on_error):
+        raise TypeError(f"on_error must be callable, got {type(on_error).__name__}")
+    try:
+        signature = inspect.signature(on_error)
+    except (TypeError, ValueError):
+        return  # a builtin or C callable: nothing to inspect, so nothing to refuse
+    try:
+        signature.bind(None, {})
+    except TypeError:
+        raise TypeError(
+            "on_error is called as on_error(exc, info) — info being a dict with "
+            f"'phase' and, for a task, 'task_id' — but {on_error!r} has the "
+            f"signature {signature}"
+        ) from None
 
 
 def _timeout_envelope(name: str, max_run_ms: int) -> dict[str, Any]:
@@ -348,7 +398,11 @@ class Worker:
         # write that failed while finalizing a task. Without it these are silent:
         # the run loop carries on either way, so this is the only place an
         # operator learns a worker is limping.
+        if on_error is not None:
+            _check_on_error(on_error)
         self._on_error = on_error
+        # Whether a raising hook has been logged yet — see _report.
+        self._hook_failure_logged = False
         # name -> registration; the payload-arity decision and the batch size are
         # settled here at registration so the worker hot path never re-inspects
         # signatures.
@@ -519,9 +573,22 @@ class Worker:
     def _report(self, exc: BaseException, **info: Any) -> None:
         if self._on_error is None:
             return
-        with contextlib.suppress(BaseException):
-            # A reporting hook must never take the worker down with it.
+        try:
             self._on_error(exc, info)
+        except BaseException:  # noqa: BLE001 - a hook must never take the worker down
+            # But not silently: a hook that raises reports nothing, and the
+            # error it was handed is lost with it. Logged once per worker — a
+            # broken hook fails the same way on every call, and a claim failing
+            # in a loop would otherwise write this four times a second.
+            if not self._hook_failure_logged:
+                self._hook_failure_logged = True
+                _log.exception(
+                    "cairnq worker: on_error raised while reporting %r (%s); the "
+                    "report was lost, and further failures of this hook will "
+                    "not be logged",
+                    exc,
+                    info,
+                )
 
     # ----------------------------------------------------------------- run loop
     async def run(self, *, concurrency: int | None = None) -> None:
@@ -738,6 +805,8 @@ class Worker:
             # Retryable, so backoff / max_attempts / cancel-wins all apply
             # exactly as for a raised exception.
             return _timeout_envelope(name, self._max_run_ms), True
+        if isinstance(exc, _HandlerCancelled):
+            return _cancelled_envelope(name), True
         # Everything else is what a handler could equally have passed to
         # ctx.fail(), so it goes through the same normalizer — a TaskError keeps
         # its own retryability, anything else is retryable.
@@ -817,11 +886,25 @@ class Worker:
         TaskContext._owned), then the handler task is cancelled and left to die at
         its next await. The caller records the handler_timeout failure; lease
         recovery is NOT involved, so redelivery is immediate."""
-        if self._max_run_ms is None:
-            return await invoke()
+        # A task of its own even without a ceiling, because that is what tells
+        # the two cancellations apart: the handler ending in a CancelledError of
+        # its own making leaves `runner` cancelled and this coroutine untouched,
+        # while the worker's own task being cancelled raises here and leaves
+        # `runner` to be told. Awaiting the handler inline cannot distinguish
+        # them, and `Task.cancelling()` — which could — is 3.11+.
         runner = asyncio.create_task(invoke())
-        done, _ = await asyncio.wait({runner}, timeout=self._max_run_ms / 1000)
+        timeout = None if self._max_run_ms is None else self._max_run_ms / 1000
+        try:
+            done, _ = await asyncio.wait({runner}, timeout=timeout)
+        except asyncio.CancelledError:
+            # This call is being torn down from outside (the loop is closing).
+            # Pass it on to the handler, as an inline await would have.
+            runner.cancel()
+            runner.add_done_callback(_consume_result)
+            raise
         if done:
+            if runner.cancelled():
+                raise _HandlerCancelled
             return runner.result()  # or re-raises what the handler raised
         for ctx in ctxs:
             ctx._mark_lease_lost()

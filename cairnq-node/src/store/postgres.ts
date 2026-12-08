@@ -151,7 +151,13 @@ export class PostgresStore extends TaskStore {
    */
   constructor(
     source: string | PgExecutor,
-    private readonly opts: { max?: number; schema?: string } = {},
+    private readonly opts: {
+      max?: number;
+      schema?: string;
+      /** DSN path only: hears about idle pooled connections that failed — see
+       * createPoolExecutor. An injected executor owns its own pool's errors. */
+      onError?: (err: unknown) => void;
+    } = {},
   ) {
     super();
     this.dsn = typeof source === "string" ? source : null;
@@ -209,7 +215,11 @@ export class PostgresStore extends TaskStore {
     const generation = this.generation;
     const executor =
       this.provided ??
-      (await createPoolExecutor(this.dsn!, { max: this.opts.max, schema: this.opts.schema }));
+      (await createPoolExecutor(this.dsn!, {
+        max: this.opts.max,
+        schema: this.opts.schema,
+        onError: this.opts.onError,
+      }));
     try {
       // Before migrations, which would otherwise create the very installation
       // this is trying to warn about.
