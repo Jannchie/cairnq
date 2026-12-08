@@ -319,8 +319,14 @@ async def test_a_raising_on_error_is_logged_once_and_the_worker_carries_on(
 
     with caplog.at_level("ERROR", logger="cairnq"):
         async with worker.background():
-            ids = [(await client.submit("job", {})).id for _ in range(3)]
-            await wait_for(lambda: _status(client, ids[-1], "succeeded"))
+            # One at a time: the two failures have to be spent before the task
+            # that proves the worker carried on, and tasks claimed in one poll
+            # finish in no promised order.
+            for spent in (1, 2):
+                await client.submit("job", {})
+                await wait_for(lambda spent=spent: failures >= spent)
+            last = (await client.submit("job", {})).id
+            await wait_for(lambda: _status(client, last, "succeeded"))
     await store.close()
 
     logged = [r for r in caplog.records if r.name == "cairnq"]
@@ -328,7 +334,7 @@ async def test_a_raising_on_error_is_logged_once_and_the_worker_carries_on(
     # Both halves: what the hook was handed, and what the hook itself raised.
     assert "disk I/O error" in logged[0].getMessage()
     assert logged[0].exc_info is not None and logged[0].exc_info[0] is KeyError
-    assert (await client.get(ids[-1])).status == "succeeded"
+    assert (await client.get(last)).status == "succeeded"
 
 
 async def _status(client, task_id: str, status: str) -> bool:
