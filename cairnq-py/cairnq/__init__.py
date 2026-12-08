@@ -27,6 +27,7 @@ from .errors import (
 from .models import STATUSES, Task, TaskDef, TaskRef, TaskStatus, is_terminal_status
 from .retention import Retention, RetentionRule
 from .store import Conflict, PostgresStore, SQLiteStore, TaskStore
+from .sync_context import SyncTaskContext
 from .worker import Worker
 
 # Read from the installed package metadata rather than repeated here: the version
@@ -40,6 +41,7 @@ __all__ = [
     "CairnQ",
     "Worker",
     "TaskContext",
+    "SyncTaskContext",
     "Task",
     "TaskDef",
     "TaskRef",

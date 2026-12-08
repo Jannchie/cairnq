@@ -1,6 +1,7 @@
 import { DEFAULT_RETRY_BACKOFF_MAX_MS, DEFAULT_RETRY_BACKOFF_MS, failDelayMs } from "./backoff.js";
 import { asEnvelope, type FailReason, LostLease } from "./errors.js";
 import { cancelRequested, type Task } from "./models.js";
+import { TaskCanceled } from "./errors.js";
 import type { SubmitOptions } from "./client.js";
 import type { TaskStore } from "./store/base.js";
 import type { PgSession } from "./store/pg-executor.js";
@@ -102,7 +103,15 @@ export class TaskContext {
     return this.leaseLost;
   }
 
-  /** Aborts when the lease is lost. Pass it to fetch / any AbortSignal-aware API. */
+  /**
+   * Aborts when the handler's work has become moot: the lease was lost, or a
+   * cancel was requested. Pass it to fetch / any AbortSignal-aware API.
+   * `signal.reason` says which — a `LostLease` or a `TaskCanceled` — and keeps
+   * the first of the two. A cancel is seen on the worker's next heartbeat (a
+   * third of the lease), or sooner by a write through this context or by
+   * `canceled()`; after it, whatever the handler returns or throws, the task
+   * finalizes as canceled.
+   */
   get signal(): AbortSignal {
     return this.abort.signal;
   }
@@ -128,7 +137,11 @@ export class TaskContext {
    * every payload back on every beat.
    */
   observeCancel(cancelRequested: boolean): void {
-    if (cancelRequested) this.cancelSeen = true;
+    if (!cancelRequested || this.cancelSeen) return;
+    this.cancelSeen = true;
+    // No-op when the lease was lost first: the signal fires once, and its reason
+    // stays the one it fired for.
+    this.abort.abort(new TaskCanceled(this.task.id));
   }
 
   /**
@@ -187,12 +200,26 @@ export class TaskContext {
     );
   }
 
-  /** Cooperative cancel check. Free once a heartbeat has already seen the flag. */
+  /**
+   * True once a cancel request for this task has been seen — on a heartbeat, on
+   * a write through this context, or by `canceled()`. A plain read of what is
+   * already known, never a query, so it can lag the request by up to a
+   * heartbeat; `signal` aborts at the moment it turns true.
+   */
+  get cancelRequested(): boolean {
+    return this.cancelSeen;
+  }
+
+  /**
+   * Cooperative cancel check that asks the database now, unless the request has
+   * already been seen. `cancelRequested` / `signal` are the same answer without
+   * the read, as of the last heartbeat.
+   */
   async canceled(): Promise<boolean> {
     if (this.cancelSeen) return true;
     const t = await this.store.get(this.task.id);
     if (!t) return true;
-    if (cancelRequested(t)) this.cancelSeen = true;
+    this.observeCancel(cancelRequested(t));
     return this.cancelSeen || t.status === "canceled";
   }
 

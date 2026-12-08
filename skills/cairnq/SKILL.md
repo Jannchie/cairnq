@@ -70,7 +70,15 @@ embed the worker in an event loop you manage.
 `ctx.lostLease` / `ctx.lost_lease` goes true once another worker took the task over
 after this lease expired: nothing written after that is recorded, so a handler with
 real side effects should check it and return. For cancellable I/O, TS exposes
-`ctx.signal` (`AbortSignal`), Python `ctx.lease_lost` (`asyncio.Event`).
+`ctx.signal` (`AbortSignal`), Python `ctx.abort_event` (`asyncio.Event`); both
+also fire when a cancel is requested, and `ctx.cancelRequested` /
+`ctx.cancel_requested` is the flag for that case (`signal.reason` is a
+`TaskCanceled` rather than a `LostLease`). The worker's heartbeat is what brings
+the cancel in, so the signal lags the request by up to a third of the lease.
+
+A Python handler written as a plain `def` runs on a thread and gets the same
+`ctx` with blocking methods: `ctx.progress(0.5)`, `if ctx.canceled(): return`,
+`ctx.abort_event.wait(timeout)` (a `threading.Event` there).
 
 ### Batch delivery (optional)
 
@@ -181,9 +189,11 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   work by name — a Python and a TypeScript worker can share `default`, each taking
   only its own tasks. A worker with no handlers claims nothing.
 - **Cooperative cancel.** Cancelling a *queued* task is immediate; cancelling a
-  *running* one only sets a flag, so the handler must check `ctx.canceled()` and
-  return. Cancel then beats every other outcome — the result is discarded, a
-  throwing attempt or expired lease still ends `canceled`, never redelivered.
+  *running* one only sets a flag, so the handler must stop on its own: pass
+  `ctx.signal` to its I/O (TS), wait on `ctx.abort_event` (Python), or check
+  `ctx.canceled()` between steps. Cancel then beats every other outcome — the
+  result is discarded, a throwing attempt or expired lease still ends
+  `canceled`, never redelivered.
 - **A hung handler needs `max_run_ms`.** Heartbeats renew the lease for as long as
   a handler runs, so without a ceiling a wedged one holds its task `running` and
   its concurrency slot forever (cancel can't help — cooperative checks need a live

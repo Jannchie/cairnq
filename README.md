@@ -206,11 +206,14 @@ and a JSON protocol.
   exponential backoff (1s doubling to 30s by default), `attempt` /
   `max_attempts`, queues,
   priority, progress, task chains (`parent_id` / `root_id` / `correlation_id`).
-- **Cooperative cancel**: cancelling a running task sets a flag; when the handler
-  returns after checking `ctx.canceled()`, the task finalizes as `canceled` (the
-  result is discarded — cancel wins). Cancelling a queued task is immediate. Cancel
-  outranks every other outcome: a cancelled task is never redelivered, even if its
-  attempt failed retryably or its worker crashed.
+- **Cooperative cancel**: cancelling a running task sets a flag, and the handler
+  is told within one heartbeat — `ctx.signal` aborts (TypeScript),
+  `ctx.abort_event` is set (Python), `ctx.cancelRequested` /
+  `ctx.cancel_requested` turns true; `ctx.canceled()` asks the database at once.
+  When the handler returns or throws after that, the task finalizes as
+  `canceled` (the result is discarded — cancel wins). Cancelling a queued task is
+  immediate. Cancel outranks every other outcome: a cancelled task is never
+  redelivered, even if its attempt failed retryably or its worker crashed.
 - **Handler-controlled failure**: raise `TaskError(..., retryable=False)` to fail
   a task permanently; any other thrown error is retried up to `max_attempts`.
 - **Hung-handler ceiling**: optional `max_run_ms` / `maxRunMs` bounds one
@@ -224,7 +227,9 @@ and a JSON protocol.
   and redelivered, never lost. Python dispatches **sync handlers to a thread**,
   so the usual shape (`def handler(ctx, payload)` around a GPU call) is safe by
   construction; in TypeScript, keep synchronous work off the loop (a worker
-  thread, a child process).
+  thread, a child process). A sync handler's `ctx` has the same members with
+  methods that block instead of being awaited: `ctx.progress(0.5)`,
+  `ctx.canceled()`, `item.succeed(...)` in a batch.
 - **Retention**: nothing else ever removes rows, so a long-lived database needs a
   sweep — and with payloads that carry real data (an image, a document, a batch of
   embeddings) "nothing removes rows" is a disk leak measured in gigabytes per

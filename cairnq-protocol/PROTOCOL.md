@@ -207,6 +207,22 @@ A worker **leases** a task rather than popping it:
   `handler_timeout` failure through the ordinary `fail` statement — backoff,
   `max_attempts` and cancel-wins apply unchanged. Protocol-invisible: only
   `fail` crosses the wire.
+- **A cancel request is delivered to the handler, not only answered when it
+  asks.** The worker's beat already carries it back (`heartbeat_batch` returns
+  `cancel_requested_at_ms` for every row it renews), so a worker learns of a
+  cancel within one beat — a third of the lease — without a read of its own. An
+  SDK MUST turn the first sighting, whether on a beat, on any owned write or on
+  an explicit check, into the handle a lost lease raises: `ctx.signal` aborts
+  with a `TaskCanceled` reason (TS), `ctx.abort_event` is set (Python; it
+  supersedes the lease-only `ctx.lease_lost`), and `ctx.cancelRequested` /
+  `ctx.cancel_requested` reads true from then on. Cancellation stays
+  cooperative: nothing interrupts the handler, and whatever it then returns or
+  throws, `complete` and `fail` finalize the task as `canceled`. The explicit
+  check (`ctx.canceled()`) is the one that reads the row now rather than as of
+  the last beat. Python runs a sync handler on a thread, where it cannot await;
+  such a handler receives the same context with methods that block
+  (`SyncTaskContext`), so the check, progress and per-task settlement are open
+  to it as well.
 - `heartbeat_batch` extends several leases in one statement — what a worker's
   beat actually runs, for one task or many. It is **not** ownership-checked in
   the all-or-nothing sense the singular writes are: ownership is per row, so the

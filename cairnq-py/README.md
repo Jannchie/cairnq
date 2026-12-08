@@ -91,16 +91,36 @@ def score(ctx, payload):
     return {"score": model.forward(payload["image"])}  # blocking, off the loop
 ```
 
-A handler that does real side effects should bail out when it loses its lease —
-the task is already running on another worker and nothing it writes is recorded:
+A handler that does real side effects should bail out when its work has become
+moot — it lost its lease (nothing it writes is recorded, and the task may be
+running again) or a cancel was requested (whatever it returns, the task ends
+`canceled`). `ctx.aborted` turns true in both cases, and `ctx.abort_event` is set:
 
 ```python
 @worker.task("long.job")
 async def long_job(ctx, payload):
     for chunk in chunks:
-        if ctx.lost_lease or await ctx.canceled():
+        if ctx.aborted:
             return
         await process(chunk)
+```
+
+`ctx.lost_lease` and `ctx.cancel_requested` say which. A cancel reaches the
+worker on its next heartbeat (a third of the lease); `await ctx.canceled()` asks
+the database at once.
+
+A handler written as a plain `def` runs on a thread, so that blocking work does
+not stall the heartbeat. Its `ctx` is a `SyncTaskContext`: the same members, with
+methods that block instead of being awaited.
+
+```python
+@worker.task("render")
+def render(ctx, payload):
+    for i, frame in enumerate(payload["frames"]):
+        if ctx.cancel_requested:
+            return
+        draw(frame)                       # blocking work
+        ctx.progress((i + 1) / len(payload["frames"]))
 ```
 
 ## Multi-host

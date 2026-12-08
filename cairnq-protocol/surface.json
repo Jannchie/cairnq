@@ -77,7 +77,7 @@
 
     "TaskContext": {
       "shared": [
-        "attempt", "canceled", "correlation_id", "fail", "heartbeat", "lost_lease", "max_attempts",
+        "attempt", "cancel_requested", "canceled", "correlation_id", "fail", "heartbeat", "lost_lease", "max_attempts",
         "metadata", "name", "payload", "progress", "queue", "root_id", "settled",
         "submit", "succeed", "succeed_in", "task_id", "wait", "worker_id"
       ],
@@ -85,13 +85,17 @@
       "only_node": [
         {
           "member": "signal",
-          "reason": "The lease-lost handle, in each language's own currency: an AbortSignal to hand to fetch here, an asyncio.Event to await there (cairnq-py's lease_lost). Same capability, and neither type exists in the other runtime."
+          "reason": "The handle that fires when the handler's work has become moot (lease lost, or cancel requested), in each language's own currency: an AbortSignal to hand to fetch here, an Event to wait on there (cairnq-py's abort_event, with aborted as its flag). Same capability, and neither type exists in the other runtime."
         }
       ],
       "only_py": [
         {
           "member": "lease_lost",
-          "reason": "See TaskContext.signal under only_node — the same handle, as an asyncio.Event."
+          "reason": "Deprecated in favour of abort_event: the lease-only half of that handle, kept so existing handlers keep working."
+        },
+        {
+          "members": ["abort_event", "aborted"],
+          "reason": "See TaskContext.signal under only_node — the same handle as an Event, and the flag TypeScript reads off it as signal.aborted."
         }
       ]
     }
@@ -191,6 +195,12 @@
       }
     ],
     "only_py": [
+      {
+        "members": [
+          "SyncTaskContext"
+        ],
+        "reason": "The context a sync handler receives: TaskContext with methods that block the handler's thread. TypeScript has one thread and one kind of handler, so there is nothing for it to mirror."
+      },
       {
         "members": [
           "Retention"
