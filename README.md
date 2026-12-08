@@ -179,6 +179,16 @@ handler pays for the exclusion with the very resources the limit exists to
 protect. Work blocked on a saturated resource stays `queued` and claimable by
 another worker.
 
+A unit is held until the handler has really ended, which is not always when the
+worker stops waiting for it. An attempt abandoned at `max_run_ms`, or at the end
+of a stop's grace period, gives its concurrency slot back at once — but a sync
+Python handler's thread cannot be cancelled, and a TypeScript handler that
+ignores `ctx.signal` keeps running. The unit stays charged until that code
+returns, so capacity 1 remains mutual exclusion across a timeout; a handler that
+never returns keeps its unit until the process restarts. An async handler that
+hands the work to a thread of its own has to wait for that thread on its way out
+for the unit to cover it.
+
 **A capacity is per worker process, not per machine or per cluster.** Two replicas
 each declaring `{"gpu": 1}` will run two calls against that GPU at once — the
 ceiling moved the constraint out of your deployment topology and into the code,

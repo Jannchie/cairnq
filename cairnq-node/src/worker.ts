@@ -155,6 +155,30 @@ function timeoutEnvelope(name: string, maxRunMs: number): Record<string, unknown
 }
 
 const TIMED_OUT = Symbol("cairnq.timedOut");
+/**
+ * A registration whose handler reports when its own code has ended, as opposed
+ * to when the worker stopped waiting for it.
+ *
+ * `ended()` is the handler's promise with its outcome erased, or undefined if
+ * the handler was never entered (or threw before returning one) — in which case
+ * there is nothing still running to wait for.
+ */
+function watchHandler(reg: Registration): {
+  reg: Registration;
+  ended: () => Promise<void> | undefined;
+} {
+  let ended: Promise<void> | undefined;
+  const fn = (...args: unknown[]): unknown => {
+    const returned = (reg.fn as (...a: unknown[]) => unknown)(...args);
+    ended = Promise.resolve(returned).then(
+      () => {},
+      () => {},
+    );
+    return returned;
+  };
+  return { reg: { ...reg, fn: fn as Registration["fn"] }, ended: () => ended };
+}
+
 /** What `attempt` resolves to when a stop's grace period ran out under it. */
 const RELEASED = Symbol("cairnq.released");
 
@@ -614,18 +638,30 @@ export class Worker {
       }
       for (const { src, calls } of drawn) {
         for (const [reg, group] of calls) {
-          // Charged before the handler starts and refunded when it settles, so
-          // the resource covers exactly the span the call holds its slot.
+          // Charged before the handler starts and refunded when the HANDLER
+          // ends — which is not always when the call does. A call abandoned at
+          // maxRunMs is over as far as the worker is concerned, and gives its
+          // concurrency slot back at once; but the handler it stopped waiting
+          // for may still be holding the GPU the resource stands for, and a
+          // unit refunded then would start a second one beside it.
           const resource = src.resource;
           this.planner.acquire(resource);
+          const refund = () => {
+            this.planner.release(resource);
+            if (resource != null) this.freedWake();
+          };
           // An unregistered name has nothing to run, so it never starts a handler
           // or a heartbeat; everything else is one call, batched or not.
+          const watched = reg != null && resource != null ? watchHandler(reg) : null;
           const call =
-            reg == null ? this.failNoHandler(group[0], leaseMs) : this.runCall(reg, group, leaseMs);
+            reg == null
+              ? this.failNoHandler(group[0], leaseMs)
+              : this.runCall(watched?.reg ?? reg, group, leaseMs);
           const p = call.finally(() => {
-            this.planner.release(resource);
             running.delete(p);
-            if (resource != null) this.freedWake();
+            const handler = watched?.ended();
+            if (handler) void handler.then(refund);
+            else refund();
           });
           running.add(p);
         }

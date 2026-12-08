@@ -136,6 +136,62 @@ async def _call(handler: Handler, is_async: bool, *args: Any) -> Any:
     return await result if inspect.isawaitable(result) else result
 
 
+class _HandlerWatch:
+    """A registration whose handler reports when its own code has ended, as
+    opposed to when the worker stopped waiting for it.
+
+    The two differ after `max_run_ms`: the attempt is abandoned and the call
+    returns, while a sync handler's thread runs on (a thread cannot be
+    cancelled) and an async handler may still be unwinding. `when_ended` runs
+    its callback once the handler has really returned — immediately, if it
+    already has, or if it was never entered at all. (A sync handler whose
+    thread is picked up in the instant after the call gave up on it slips
+    through as "never entered"; that takes a saturated executor and a
+    `max_run_ms` shorter than its queue.)"""
+
+    def __init__(self, reg: "_Registration") -> None:
+        self._loop = asyncio.get_running_loop()
+        self._entered = False
+        self._ended = False
+        self._waiting: list[Callable[[], None]] = []
+        fn = reg.fn
+
+        if reg.is_async:
+
+            async def watched(*args: Any) -> Any:
+                self._entered = True
+                try:
+                    return await fn(*args)
+                finally:
+                    self._finish()
+
+        else:
+
+            def watched(*args: Any) -> Any:
+                # On a worker thread: the flag is a plain write, and the finish
+                # is posted to the loop, which owns everything it touches.
+                self._entered = True
+                try:
+                    return fn(*args)
+                finally:
+                    with contextlib.suppress(RuntimeError):  # loop already closed
+                        self._loop.call_soon_threadsafe(self._finish)
+
+        self.reg = _Registration(watched, reg.wants_payload, reg.is_async, reg.batch, reg.resource)
+
+    def _finish(self) -> None:
+        self._ended = True
+        waiting, self._waiting = self._waiting, []
+        for callback in waiting:
+            callback()
+
+    def when_ended(self, callback: Callable[[], None]) -> None:
+        if self._ended or not self._entered:
+            callback()
+        else:
+            self._waiting.append(callback)
+
+
 @dataclass(frozen=True)
 class _Registration:
     """What `worker.task` recorded for one task name."""
@@ -629,18 +685,35 @@ class Worker:
                     continue
                 for src, calls in claimed:
                     for reg, group in calls:
-                        # Charged before the handler starts and refunded when it
-                        # settles, so the resource covers exactly the span the
-                        # call holds its slot.
+                        # Charged before the handler starts and refunded when the
+                        # HANDLER ends — which is not always when the call does. A
+                        # call abandoned at max_run_ms is over as far as the worker
+                        # is concerned, and gives its concurrency slot back at
+                        # once; but the thread it stopped waiting for may still be
+                        # holding the GPU the resource stands for, and a unit
+                        # refunded then would start a second one beside it.
                         self._planner.acquire(src.resource)
+                        watch = None
+                        if reg is not None and src.resource is not None:
+                            watch = _HandlerWatch(reg)
+                            reg = watch.reg
 
                         def settled(
-                            fut: asyncio.Task, resource: str | None = src.resource
+                            fut: asyncio.Task,
+                            resource: str | None = src.resource,
+                            watch: _HandlerWatch | None = watch,
                         ) -> None:
                             running.discard(fut)
-                            self._planner.release(resource)
-                            if resource is not None:
-                                self._freed.set()
+
+                            def refund() -> None:
+                                self._planner.release(resource)
+                                if resource is not None:
+                                    self._freed.set()
+
+                            if watch is None:
+                                refund()
+                            else:
+                                watch.when_ended(refund)
 
                         # An unregistered name has nothing to run, so it never
                         # starts a handler or a heartbeat; everything else is one

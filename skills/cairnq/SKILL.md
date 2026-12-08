@@ -128,6 +128,12 @@ claimable by another worker — it never sits on a lease waiting its turn.
 **Per worker process, not per cluster.** Two replicas each declaring `{"gpu": 1}`
 run two calls against that GPU. For one GPU, run one worker process.
 
+A unit is refunded when the handler's own code ends, not when the worker stops
+waiting for it: after `max_run_ms` the concurrency slot is free at once, but the
+unit stays charged while an uncancellable sync thread (Python) or a handler
+ignoring `ctx.signal` (TS) is still running. A handler that never returns keeps
+its unit until the process restarts.
+
 ## API side
 
 ```ts
