@@ -151,8 +151,9 @@ class TaskCanceled(CairnQError):
 
 
 class LostLease(CairnQError):
-    """A worker write affected 0 rows: the lease expired and was reclaimed.
-    The worker must stop touching this task."""
+    """A worker write affected 0 rows: the attempt that made it no longer holds
+    the task — its lease expired and the task was recovered, and possibly claimed
+    again. The worker must stop touching this task."""
 
     def __init__(self, task_id: str):
         self.task_id = task_id

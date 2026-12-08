@@ -67,8 +67,11 @@ embed the worker in an event loop you manage.
 (parent/root/correlation wired automatically). Heartbeats are automatic — call
 `ctx.heartbeat()` only if one step outlasts the lease.
 
-`ctx.lostLease` / `ctx.lost_lease` goes true once another worker took the task over
-after this lease expired: nothing written after that is recorded, so a handler with
+`ctx.lostLease` / `ctx.lost_lease` goes true once the task was taken back after
+this lease expired — recovered, and possibly claimed again by another worker or
+by this one. A lease that merely ran out is not lost: until someone recovers the
+task, the attempt still owns it and a late result is kept. Once it is lost,
+nothing written after that is recorded, so a handler with
 real side effects should check it and return. For cancellable I/O, TS exposes
 `ctx.signal` (`AbortSignal`), Python `ctx.lease_lost` (`asyncio.Event`).
 
@@ -199,7 +202,8 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   loop until it returns fewer than `limit`).
 - **Blocking work must leave the loop.** The heartbeat renews leases on the
   worker's own event loop, so a handler that blocks it lets its lease expire and
-  its task get recovered *while it is still running*. Python sends **sync
+  its task get recovered *while it is still running* — its result is then kept
+  only if no worker recovered the task first. Python sends **sync
   handlers to a thread** automatically; blocking inside an `async` handler is the
   case nothing can save — keep synchronous work off the loop.
 - **Worker errors are silent unless you ask.** `on_error` / `onError` reports what

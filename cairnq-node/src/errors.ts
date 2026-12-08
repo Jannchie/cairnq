@@ -160,7 +160,10 @@ export class TaskCanceled extends CairnQError {
   }
 }
 
-/** A worker write affected 0 rows: the lease expired and was reclaimed. */
+/**
+ * A worker write affected 0 rows: the attempt that made it no longer holds the
+ * task — its lease expired and the task was recovered, and possibly claimed again.
+ */
 export class LostLease extends CairnQError {
   constructor(public taskId: string) {
     super(`lost lease on task ${taskId}`);
