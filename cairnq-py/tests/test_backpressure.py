@@ -9,7 +9,7 @@ import asyncio
 
 import pytest
 
-from cairnq import CairnQ, QueueFull, Worker
+from cairnq import AlreadyExists, CairnQ, QueueFull, Worker
 from cairnq.backpressure import QueueDepthGate
 from cairnq.store.sqlite import SQLiteStore
 
@@ -77,6 +77,49 @@ async def test_raises_queue_full_on_timeout_and_enqueues_nothing(client, db_path
         with pytest.raises(QueueFull):
             await gated.submit("job", {"i": 1})
         # The whole point of raising: the backlog did not grow past the limit.
+        assert await client.queue_depth("default", 10) == 9
+    finally:
+        await gated.close()
+
+
+# A keyed submit that adds no row adds no depth, so a full queue has nothing to
+# push back on: it used to wait out max_queue_wait_ms and raise QueueFull about a
+# task that already existed.
+async def test_returns_the_task_under_a_key_without_waiting_on_a_full_queue(db_path):
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        first = await gated.submit("job", {"i": 0}, key="k")
+        again = await gated.submit("job", {"i": 1}, key="k")
+        assert again.id == first.id
+        cached = await gated.submit("job", {"i": 2}, key="k", conflict="reuse-succeeded")
+        assert cached.id == first.id
+    finally:
+        await gated.close()
+
+
+async def test_a_rejected_key_raises_already_exists_on_a_full_queue(db_path):
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        await gated.submit("job", {"i": 0}, key="k")
+        with pytest.raises(AlreadyExists):
+            await gated.submit("job", {"i": 1}, key="k", conflict="reject")
+    finally:
+        await gated.close()
+
+
+async def test_a_keyed_submit_that_inserts_a_row_is_still_gated(client, db_path):
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        first = await gated.submit("job", {"i": 0}, key="k")
+        # A new key and a replacement both add a row.
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {"i": 1}, key="other")
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {"i": 2}, key="k", conflict="replace")
+        assert (await client.get_by_key("k")).id == first.id
         assert await client.queue_depth("default", 10) == 9
     finally:
         await gated.close()

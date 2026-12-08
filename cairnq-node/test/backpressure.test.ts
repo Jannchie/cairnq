@@ -3,7 +3,7 @@
 // Without these a producer that outruns its workers is bounded only by disk.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { CairnQ, QueueFull, Worker } from "../src/index.js";
+import { AlreadyExists, CairnQ, QueueFull, Worker } from "../src/index.js";
 import { QueueDepthGate } from "../src/backpressure.js";
 import { SQLiteStore } from "../src/store/sqlite.js";
 import { freshDbPath, sleep, waitFor } from "./helpers.js";
@@ -85,6 +85,53 @@ describe("QueueDepthGate", () => {
       await gated.submit("job", { i: 0 });
       await expect(gated.submit("job", { i: 1 })).rejects.toThrow(QueueFull);
       // The whole point of raising: the backlog did not grow past the limit.
+      expect(await client.queueDepth("default", 10)).toBe(9);
+    } finally {
+      await gated.close();
+    }
+  });
+
+  // A keyed submit that adds no row adds no depth, so a full queue has nothing
+  // to push back on: it used to wait out maxQueueWaitMs and raise QueueFull
+  // about a task that already existed.
+  it("returns the task already under a key without waiting on a full queue", async () => {
+    const gated = CairnQ.sqlite(dbPath, { maxQueueDepth: 1, maxQueueWaitMs: 120 });
+    await gated.connect();
+    try {
+      const first = await gated.submit("job", { i: 0 }, { key: "k" });
+      const again = await gated.submit("job", { i: 1 }, { key: "k" });
+      expect(again.id).toBe(first.id);
+      const cached = await gated.submit("job", { i: 2 }, { key: "k", conflict: "reuse-succeeded" });
+      expect(cached.id).toBe(first.id);
+    } finally {
+      await gated.close();
+    }
+  });
+
+  it("raises AlreadyExists, not QueueFull, for a rejected key on a full queue", async () => {
+    const gated = CairnQ.sqlite(dbPath, { maxQueueDepth: 1, maxQueueWaitMs: 120 });
+    await gated.connect();
+    try {
+      await gated.submit("job", { i: 0 }, { key: "k" });
+      await expect(gated.submit("job", { i: 1 }, { key: "k", conflict: "reject" })).rejects.toThrow(
+        AlreadyExists,
+      );
+    } finally {
+      await gated.close();
+    }
+  });
+
+  it("still gates a keyed submit that inserts a row", async () => {
+    const gated = CairnQ.sqlite(dbPath, { maxQueueDepth: 1, maxQueueWaitMs: 120 });
+    await gated.connect();
+    try {
+      const first = await gated.submit("job", { i: 0 }, { key: "k" });
+      // A new key and a replacement both add a row.
+      await expect(gated.submit("job", { i: 1 }, { key: "other" })).rejects.toThrow(QueueFull);
+      await expect(
+        gated.submit("job", { i: 2 }, { key: "k", conflict: "replace" }),
+      ).rejects.toThrow(QueueFull);
+      expect((await client.getByKey("k"))?.id).toBe(first.id);
       expect(await client.queueDepth("default", 10)).toBe(9);
     } finally {
       await gated.close();

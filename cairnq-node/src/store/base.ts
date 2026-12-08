@@ -508,7 +508,9 @@ export abstract class TaskStore {
     // After validation and before the first write: bad arguments should fail
     // now, not after waiting out a full queue. Reads the resolved queue, so the
     // gate cannot throttle one queue while the row lands on another.
-    if (this.gate) await this.gate.acquire(ins.queue as string);
+    if (await this.gatedInsert(ins.queue as string, key, conflict)) {
+      await this.gate?.acquire(ins.queue as string);
+    }
     if (key === null) return this.toTask((await this.fetch("insert_task", ins))[0]);
 
     // A key makes submit a read-then-write, so it has to be one transaction —
@@ -540,6 +542,29 @@ export abstract class TaskStore {
       await fetch("upsert_key", { key, task_id: id });
       return this.toTask(row);
     });
+  }
+
+  /**
+   * Whether this submit has to wait at the depth gate: only if the queue is
+   * gated and the submit is going to add a row to it.
+   *
+   * A keyed submit often adds nothing — `reuse` hands back the task already
+   * under the key, `reject` raises — and making those wait out a full queue
+   * charges a caller for depth it does not add: a de-duplicated resubmit would
+   * block for `maxQueueWaitMs` and then raise QueueFull about a row it was never
+   * going to insert. So the key is looked up first, with the status-only read.
+   *
+   * It is a hint, not the decision: the transaction in `submit` re-reads under
+   * the key's lock and has the last word. If the task under the key finishes or
+   * is purged in between, the insert that follows was not gated — one row past a
+   * limit that is soft to begin with (see QueueDepthGate).
+   */
+  private async gatedInsert(queue: string, key: string | null, conflict: Conflict): Promise<boolean> {
+    if (this.gate?.limitFor(queue) == null) return false;
+    if (key === null || conflict === "replace") return true;
+    const current = await this.getStatusByKey(key);
+    if (current === null) return true;
+    return conflict !== "reject" && !reusable(conflict, current.status);
   }
 
   async get(taskId: string): Promise<Task | null> {
