@@ -287,7 +287,8 @@ specializations), `heartbeat`, `heartbeat_batch`, `progress`, `complete`,
 `succeed`, `fail`.
 
 Connect-time, run by both SDKs before any of the above: `protocol_version` (the
-version guard) and `installations` (the schema guard — see "Schema" below).
+version guard), `installations` (the schema guard — see "Schema" below) and, on
+Postgres, `lock_migrations` (the cold-start lock — see "Schema" below).
 Neither is a state transition; both are reads the SDK makes on the way up.
 
 `stats` is the one aggregate read: task counts grouped by queue and status
@@ -710,3 +711,12 @@ Migrations are applied in filename order and recorded in `cairnq_migrations`
 processes cold-starting on the same database can't both decide a migration is
 unapplied and both run it. Each runs at most once, which is what lets a future
 non-idempotent migration (e.g. `ALTER`) be safe.
+
+On Postgres the table lock cannot cover the ledger's own creation, since it is a
+lock on the table being created, and `create table if not exists` is not safe to
+race: two sessions can both find the name missing, and the loser fails on the
+catalog's unique index rather than being told the table exists. So the ledger —
+and the schema, where the SDK creates one — is created in a transaction that
+first runs `lock_migrations`, a transaction-scoped advisory lock on a fixed key.
+Every SDK must take it through that statement: SDKs locking different keys do
+not exclude each other.

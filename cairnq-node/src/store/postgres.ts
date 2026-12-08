@@ -297,10 +297,17 @@ export class PostgresStore extends TaskStore {
   }
 
   private async applyMigrations(executor: PgExecutor): Promise<void> {
-    await executor.exec(
-      "create table if not exists cairnq_migrations " +
-        "(name text primary key, applied_at_ms bigint not null)",
-    );
+    // Under the cold-start lock: `create table if not exists` is not safe to
+    // race, and processes starting together on an empty database do race it —
+    // the loser fails on the catalog's unique index and its connect() throws.
+    // The table lock below cannot cover this; it is a lock on this very table.
+    await executor.tx(async (s) => {
+      await s.exec(this.statements.lock_migrations);
+      await s.exec(
+        "create table if not exists cairnq_migrations " +
+          "(name text primary key, applied_at_ms bigint not null)",
+      );
+    });
     for (const { name, sql } of loadMigrations("postgres")) {
       // Check and apply inside one transaction, with the table lock taken up
       // front: two processes cold-starting together would otherwise both see a
