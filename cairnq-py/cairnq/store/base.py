@@ -204,6 +204,9 @@ def statement_params(sql: str) -> tuple[str, ...]:
 
 #: One draw inside a `claim_session`: (names, limit) -> the rows it took.
 ClaimDraw = Callable[[list[str] | None, int], Awaitable[list[Task]]]
+#: The read that orders draws inside a `claim_session`: names -> the priority of
+#: each name's first due task, for the names that have one.
+ClaimHeads = Callable[[list[str]], Awaitable[dict[str, int]]]
 
 
 class TaskStore(ABC):
@@ -595,7 +598,7 @@ class TaskStore(ABC):
             worker_id=worker_id,
             lease_ms=lease_ms,
             names=name_list,
-            plan=lambda claim: claim(name_list, limit),
+            plan=lambda claim, _heads: claim(name_list, limit),
         )
         return claimed if claimed is not None else []
 
@@ -606,7 +609,7 @@ class TaskStore(ABC):
         worker_id: str,
         lease_ms: int = 30_000,
         names: list[str] | None,
-        plan: Callable[[ClaimDraw], Awaitable[Any]],
+        plan: Callable[[ClaimDraw, ClaimHeads], Awaitable[Any]],
     ) -> Any:
         """Open one claim transaction and let the caller draw from it repeatedly.
 
@@ -626,7 +629,12 @@ class TaskStore(ABC):
         a name with nothing queued is a slot left idle until the next poll.
 
         `plan` runs with the write lock held, so it must await nothing but that
-        callback.
+        callback and `heads`.
+
+        `plan` is also handed `heads(names)`: for each of those names that has
+        a due task, the priority of the first row a draw for it would take —
+        what a caller drawing several names separately needs to decide which
+        draw goes first. A name with nothing due is absent from the reply.
 
         `names` is the union `plan` might ask for, and it filters the probe's
         queued-work arm. Lease recovery is deliberately NOT filtered by it — nor
@@ -684,7 +692,13 @@ class TaskStore(ABC):
                 )
                 return [self._to_task(r) for r in rows]
 
-            return await plan(claim)
+            async def heads(head_names: list[str]) -> dict[str, int]:
+                if not head_names:
+                    return {}
+                rows = await fetch("claim_heads", {**base, "names": head_names})
+                return {r["name"]: int(r["priority"]) for r in rows}
+
+            return await plan(claim, heads)
 
     async def heartbeat(self, *, task_id: str, worker_id: str, lease_ms: int = 30_000) -> Task:
         return await self._owned_write(

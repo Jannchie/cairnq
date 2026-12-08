@@ -334,10 +334,10 @@ async def test_work_behind_a_full_resource_opens_no_claim_transaction(client, db
 
     class Counting(SQLiteStore):
         async def claim_session(self, *, plan, **kwargs):
-            async def counted(claim):
+            async def counted(claim, heads):
                 nonlocal sessions
                 sessions += 1
-                return await plan(claim)
+                return await plan(claim, heads)
 
             return await super().claim_session(plan=counted, **kwargs)
 

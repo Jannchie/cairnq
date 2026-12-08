@@ -236,13 +236,22 @@ class _ClaimPlanner:
         self,
         free: int,
         claim: Callable[[list[str] | None, int], Awaitable[list[Task]]],
+        heads: Callable[[list[str]], Awaitable[dict[str, int]]],
         split: Callable[[list[Task]], list[tuple["_Registration | None", list[Task]]]],
     ) -> list[tuple[_ClaimSource, list[tuple["_Registration | None", list[Task]]]]]:
         """Draw up to `free` handler calls from one claim transaction.
 
-        Sources are served least-recently-served first — in a fixed order the
-        first source would take every free slot and the rest would starve behind
-        its backlog. A source moves to the back only when a draw actually gave it
+        The source whose first due task has the highest priority draws first, so
+        priority means the same thing across names that draw separately as it
+        does inside one draw: a `query` at priority 10 is not made to take turns
+        with a backlog of `ingest` at 0 for the GPU they share. `heads` is the
+        one read that answers it, asked only when more than one source could
+        draw — with a single source there is no order to decide — and a source
+        it reports nothing due for is skipped rather than drawn empty.
+
+        Among sources at the same priority, least-recently-served goes first —
+        in a fixed order the first source would take every free slot and the
+        rest would starve behind its backlog. A source moves to the back only when a draw actually gave it
         rows: one that was passed over, because its resource was full or nothing
         of its was queued, keeps its place and is first in line when that
         changes. Turning the order on every poll instead — which this used to do
@@ -253,11 +262,26 @@ class _ClaimPlanner:
         Each draw sizes itself from what the previous ones took, so a source with
         nothing queued costs nothing; that feedback is why this runs inside the
         claim transaction rather than dividing the budget up front. It must await
-        nothing but `claim` — the store holds the write lock while it runs.
+        nothing but `claim` and `heads` — the store holds the write lock while
+        it runs.
 
         `split` is the worker's `_deliveries`: rows become handler calls there, so
         spending the budget against its result is the only way the two cannot
         disagree."""
+        order: list[_ClaimSource] = list(self._sources)
+        open_ = [src for src in order if self._headroom(src, {}) != 0]
+        if len(open_) > 1:
+            head = await heads([name for src in open_ for name in src.names])
+            top = {
+                src: max((head[n] for n in src.names if n in head), default=None)
+                for src in open_
+            }
+            # The sort is stable, so sources at one priority keep the order they
+            # came in — least recently served first.
+            order = sorted(
+                (src for src in open_ if top[src] is not None),
+                key=lambda src: -top[src],
+            )
         drawn: list[tuple[_ClaimSource, list[tuple[_Registration | None, list[Task]]]]] = []
         left = free
         # Resource units this poll has already drawn. `_in_flight` only moves
@@ -265,7 +289,7 @@ class _ClaimPlanner:
         # — so without a local tally two sources sharing a resource would each
         # see its full ceiling and together overshoot it.
         taken: dict[str, int] = {}
-        for src in self._sources:
+        for src in order:
             if left <= 0:
                 break
             own = self._headroom(src, taken)
@@ -585,8 +609,8 @@ class Worker:
                         # transaction. Read after _freed is cleared, so a
                         # release landing from here on is not missed.
                         names=self._planner.open_names(),
-                        plan=lambda claim, free=free: self._planner.plan(
-                            free, claim, self._deliveries
+                        plan=lambda claim, heads, free=free: self._planner.plan(
+                            free, claim, heads, self._deliveries
                         ),
                     )
                 except Exception as exc:

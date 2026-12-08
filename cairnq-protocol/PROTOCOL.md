@@ -283,7 +283,8 @@ Client-side (API role): `submit`, `get`, `get_by_key`, `get_status`,
 `call` (polling loops over the statements above, not statements of their own).
 Worker-side: `claim` (and its
 `claim_one_queue` / `claim_one_name` / `claim_one_queue_one_name`
-specializations), `heartbeat`, `heartbeat_batch`, `progress`, `complete`,
+specializations), `claim_heads` (the read a worker orders separate draws by —
+see "A claim draws a separate quota per name"), `heartbeat`, `heartbeat_batch`, `progress`, `complete`,
 `succeed`, `fail`.
 
 Connect-time, run by both SDKs before any of the above: `protocol_version` (the
@@ -478,8 +479,22 @@ record. Consequences worth stating:
   leave those slots idle until the next poll.
 
   Draw order is an SDK scheduling choice, not a contract — it leaves no trace in
-  the database and conformance cannot observe it. Worth stating anyway: an SDK
-  serving draws in a fixed order lets the first name take the whole budget every
+  the database and conformance cannot observe it. Worth stating anyway, because
+  it decides **how far `priority` reaches**. The claim statement orders rows
+  inside one draw, so on its own `priority` compares tasks whose names share a
+  draw and says nothing between two names that draw separately — which means
+  giving a name a `batch` or a `resource` would silently change what its
+  priority is compared against. Both SDKs close that gap: when more than one
+  draw could claim, they first read `claim_heads` — for each name, the priority
+  of the first due row its draw would take — and serve the draws in descending
+  order of it. A task at priority 10 is therefore claimed before a task at 0
+  whenever one worker could run either, whichever names they carry; a draw with
+  no due row is skipped rather than executed empty. What it does not do is
+  preempt: a call already running finishes first, and a high-priority task in a
+  batched name still rides in a batch with whatever else that draw took.
+
+  Between draws at the same priority, an SDK
+  serving them in a fixed order lets the first name take the whole budget every
   poll and starves the rest behind its backlog, so both SDKs here serve the draw
   that has gone longest without claiming a row first. Only a draw that claimed
   something gives up its place: one passed over because its resource was at

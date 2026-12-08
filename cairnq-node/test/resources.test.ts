@@ -362,9 +362,9 @@ describe("resources", () => {
         input: Parameters<SQLiteStore["claimSession"]>[0],
         plan: Parameters<SQLiteStore["claimSession"]>[1],
       ): Promise<T | undefined> {
-        return super.claimSession(input, (claim) => {
+        return super.claimSession(input, (claim, heads) => {
           sessions++;
-          return plan(claim);
+          return plan(claim, heads);
         }) as Promise<T | undefined>;
       }
     }

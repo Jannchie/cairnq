@@ -726,7 +726,12 @@ export abstract class TaskStore {
    * with nothing queued is a slot left idle until the next poll.
    *
    * `plan` runs with the write lock held, so it must await nothing but that
-   * callback.
+   * callback and `heads`.
+   *
+   * `heads(names)` answers, for each of those names that has a due task, the
+   * priority of the first row a draw for it would take — what a caller drawing
+   * several names separately needs to decide which draw goes first. A name with
+   * nothing due is absent from the reply.
    *
    * `names` is the union `plan` might ask for, and it filters the probe's
    * queued-work arm. Lease recovery is deliberately NOT filtered by it — nor is
@@ -737,7 +742,10 @@ export abstract class TaskStore {
    */
   async claimSession<T>(
     input: { queues: string[]; workerId: string; leaseMs?: number; names: string[] | null },
-    plan: (claim: (names: string[] | null, limit: number) => Promise<Task[]>) => Promise<T>,
+    plan: (
+      claim: (names: string[] | null, limit: number) => Promise<Task[]>,
+      heads: (names: string[]) => Promise<Map<string, number>>,
+    ) => Promise<T>,
   ): Promise<T | undefined> {
     // A list-valued filter cannot be read in claim order, so the planner sorts
     // every claimable row to take LIMIT of them and the claim's cost grows with
@@ -761,7 +769,12 @@ export abstract class TaskStore {
     if (!(await this.hasClaimableWork(base))) return undefined;
     return this.tx(async (fetch) => {
       await fetch("recover_leases", base);
-      return plan(async (names, limit) => {
+      const heads = async (names: string[]): Promise<Map<string, number>> => {
+        if (!names.length) return new Map();
+        const rows = await fetch("claim_heads", { ...base, names });
+        return new Map(rows.map((r) => [r.name as string, Number(r.priority)]));
+      };
+      const claim = async (names: string[] | null, limit: number): Promise<Task[]> => {
         // A draw asking for nothing, or filtered to no names, claims nothing —
         // answer it here rather than spending a statement to learn that.
         if (limit <= 0 || names?.length === 0) return [];
@@ -780,7 +793,8 @@ export abstract class TaskStore {
           limit,
         });
         return rows.map((r) => this.toTask(r));
-      });
+      };
+      return plan(claim, heads);
     });
   }
 
