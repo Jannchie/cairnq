@@ -165,8 +165,6 @@ export class Runner {
         return s.succeed({ taskId: a.id, workerId: a.worker_id, result: a.result });
       case "complete":
         return s.complete({ taskId: a.id, workerId: a.worker_id, result: a.result });
-      case "release":
-        return s.release({ taskId: a.id, workerId: a.worker_id });
       case "fail":
         return s.fail({
           taskId: a.id,
@@ -175,6 +173,8 @@ export class Runner {
           retryable: a.retryable,
           delayMs: a.delay_ms,
         });
+      case "release":
+        return s.release({ taskId: a.id, workerId: a.worker_id });
       case "purge":
         return c.purge({
           olderThanMs: a.older_than_ms,
