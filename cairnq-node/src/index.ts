@@ -9,7 +9,13 @@ export type { TaskDef } from "./task.js";
 export { SQLiteStore } from "./store/sqlite.js";
 export { PostgresStore } from "./store/postgres.js";
 export { TaskStore } from "./store/base.js";
-export type { Conflict, ListInput, PurgeInput, SubmitInput } from "./store/base.js";
+export type {
+  CancelOptions,
+  Conflict,
+  ListInput,
+  PurgeInput,
+  SubmitInput,
+} from "./store/base.js";
 export { ListenUnavailable } from "./store/pg-executor.js";
 export type { PgExecutor, PgSession, Row } from "./store/pg-executor.js";
 export { createPoolExecutor } from "./store/pg-pool.js";

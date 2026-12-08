@@ -462,6 +462,11 @@ export class SQLiteStore extends TaskStore {
         case "run_at_ms":
           bound[name] = now + (params.delay_ms as number);
           break;
+        case "expires_at_ms":
+          // Null stays null: a task with no deadline has no column value.
+          bound[name] =
+            params.expires_in_ms == null ? null : now + (params.expires_in_ms as number);
+          break;
         case "before_ms":
           bound[name] = now - (params.older_than_ms as number);
           break;
@@ -478,6 +483,7 @@ export class SQLiteStore extends TaskStore {
           break;
         case "retryable":
         case "reset_attempt":
+        case "if_queued":
           bound[name] = params[name] ? 1 : 0;
           break;
         default:

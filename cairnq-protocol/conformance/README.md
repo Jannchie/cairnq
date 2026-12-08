@@ -40,7 +40,9 @@ the worker loop; returns an array), `heartbeat`, `heartbeat_batch`, `progress`,
 `succeed`, `complete`, `fail`. Control: `sleep` (`{ "ms": n }`), `expect`.
 
 `args` keys mirror the SDK call (e.g. `submit` takes `name`, `payload`, `key`,
-`queue`, `conflict`, `max_attempts`, `priority`, `correlation_id`; `claim` takes
+`queue`, `conflict`, `max_attempts`, `priority`, `correlation_id`,
+`run_at_delay_ms`, `expires_in_ms`; `cancel` / `cancel_by_key` take an optional
+`if_queued`; `claim` takes
 `queues`, `worker_id`, `lease_ms`, `limit`, `names`). Omitting `names` is not the
 same as passing `[]`: absent means no name filter, `[]` claims nothing.
 

@@ -21,6 +21,8 @@ _EXPECTED_INDEXES = {
     "cairnq_tasks_queue_completed_idx",
     # 0011: the referencing side of the key table's foreign key.
     "cairnq_task_keys_task_idx",
+    # 0012: queued rows that carry a deadline.
+    "cairnq_tasks_expiry_idx",
 }
 
 
@@ -54,7 +56,7 @@ async def test_applies_every_migration_to_a_fresh_database(db_path):
 
     assert applied == {name for name, _ in load_migrations("sqlite")}
     assert _EXPECTED_INDEXES <= _index_names(db_path)
-    assert _meta(db_path, "schema_version") == "11"
+    assert _meta(db_path, "schema_version") == "12"
 
 
 async def test_upgrades_a_database_left_at_an_older_migration(db_path):
@@ -83,7 +85,7 @@ async def test_upgrades_a_database_left_at_an_older_migration(db_path):
     try:
         # The later migrations ran, and the store is usable afterwards.
         assert _EXPECTED_INDEXES <= _index_names(db_path)
-        assert _meta(db_path, "schema_version") == "11"
+        assert _meta(db_path, "schema_version") == "12"
         task = await client.submit("job", {"v": 1})
         assert (await client.get(task.id)).payload == {"v": 1}
     finally:

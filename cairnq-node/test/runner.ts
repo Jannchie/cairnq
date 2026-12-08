@@ -101,6 +101,7 @@ export class Runner {
           metadata: a.metadata,
           correlationId: a.correlation_id,
           delayMs: a.run_at_delay_ms,
+          expiresInMs: a.expires_in_ms,
         });
       case "get":
         return c.get(a.id);
@@ -121,9 +122,9 @@ export class Runner {
           offset: a.offset,
         });
       case "cancel":
-        return c.cancel(a.id);
+        return c.cancel(a.id, { ifQueued: a.if_queued });
       case "cancel_by_key":
-        return c.cancelByKey(a.key);
+        return c.cancelByKey(a.key, { ifQueued: a.if_queued });
       case "retry":
         return c.retry(a.id, { resetAttempt: a.reset_attempt });
       case "retry_by_key":

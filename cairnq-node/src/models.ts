@@ -22,6 +22,10 @@ export interface Task {
   worker_id: string | null;
   lease_until_ms: number | null;
   run_at_ms: number;
+  /** The deadline for being started (`expiresInMs` at submit), or null. A
+   * queued task past it is never claimed and ends `failed` with code
+   * `expired`; a running one is unaffected. */
+  expires_at_ms: number | null;
   cancel_requested_at_ms: number | null;
   parent_id: string | null;
   root_id: string | null;
@@ -47,6 +51,7 @@ export const JSON_COLUMNS = ["payload", "result", "error", "metadata"] as const;
 export const MS_COLUMNS = [
   "lease_until_ms",
   "run_at_ms",
+  "expires_at_ms",
   "cancel_requested_at_ms",
   "created_at_ms",
   "updated_at_ms",

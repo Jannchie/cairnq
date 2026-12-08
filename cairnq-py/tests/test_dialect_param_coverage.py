@@ -143,6 +143,8 @@ def _derived(supplied: set[str]) -> set[str]:
         out.add("lease_until_ms")
     if "delay_ms" in supplied:
         out.add("run_at_ms")
+    if "expires_in_ms" in supplied:
+        out.add("expires_at_ms")
     if "older_than_ms" in supplied:
         out.add("before_ms")
     return out

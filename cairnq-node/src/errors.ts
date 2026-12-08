@@ -109,7 +109,9 @@ function timeoutDetail(task: Task | null, key: string | null): string {
  * the task the key pointed at, or the key itself when it pointed at nothing —
  * there was no id to report. */
 export class TaskTimeout extends CairnQError {
-  readonly task: Task | null;
+  /** Writable: `call(..., { cancelOnTimeout })` replaces it with the task as
+   * its cancel left it. */
+  task: Task | null;
   readonly key: string | null;
   constructor(
     public taskId: string,

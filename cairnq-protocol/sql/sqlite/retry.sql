@@ -9,6 +9,10 @@ set
     lease_until_ms = null,
     run_at_ms = :now_ms,
     cancel_requested_at_ms = null,
+    -- A deadline that has passed would fail the task again at the next sweep,
+    -- and one that has not was set for a submit this is no longer. An explicit
+    -- retry asks for the task to run.
+    expires_at_ms = null,
     completed_at_ms = null,
     -- The previous attempt's progress bar dies with the attempt.
     progress = null,

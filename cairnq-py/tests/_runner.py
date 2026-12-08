@@ -95,6 +95,7 @@ class Runner:
                 max_attempts=a.get("max_attempts", 3), priority=a.get("priority", 0),
                 metadata=a.get("metadata"),
                 delay_ms=a.get("run_at_delay_ms", 0),
+                expires_in_ms=a.get("expires_in_ms"),
             )
             # correlation_id is a store-level submit field: the public client
             # submit no longer carries the parent/root/correlation trio, which
@@ -117,9 +118,9 @@ class Runner:
         if op == "list":
             return await c.list(**a)
         if op == "cancel":
-            return await c.cancel(a["id"])
+            return await c.cancel(a["id"], if_queued=a.get("if_queued", False))
         if op == "cancel_by_key":
-            return await c.cancel_by_key(a["key"])
+            return await c.cancel_by_key(a["key"], if_queued=a.get("if_queued", False))
         if op == "retry":
             return await c.retry(a["id"], reset_attempt=a.get("reset_attempt", False))
         if op == "retry_by_key":
