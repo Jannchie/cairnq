@@ -4,7 +4,7 @@
 // real data leaks disk until someone remembers to schedule it. These pin what the
 // built-in sweep does — and, as much, what it refuses to do: purge on startup,
 // hold the write lock for a whole backlog, or outlive the store it writes to.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { CairnQ } from "../src/index.js";
 import { RetentionSweeper } from "../src/retention.js";
@@ -83,6 +83,42 @@ describeBackends("retention", (backend) => {
     const done = await finishOne(c);
     await sleep(50);
     expect(await c.get(done)).not.toBeNull();
+  });
+
+  // ...but soon after. A whole interval before the first sweep — an hour, by
+  // default — meant a process that never lived that long never swept at all.
+  it("sweeps soon after start, not a whole interval later", async () => {
+    const c = await client();
+    const done = await finishOne(c);
+    const sweeper = new RetentionSweeper(c.store, {
+      olderThanMs: 0,
+      intervalMs: 3_600_000,
+      firstSweepDelayMs: 20,
+    });
+    sweeper.start();
+    try {
+      await waitFor(async () => (await c.get(done)) === null);
+      expect(await c.get(done)).toBeNull();
+    } finally {
+      await sweeper.stop();
+    }
+  });
+
+  it("applies the retention rules on demand through the handle", async () => {
+    const c = await client({ retention: 0 });
+    const done = await finishOne(c);
+    const live = await c.submit("job", {});
+    // A cutoff of 0 means "finished before now", so step past the millisecond
+    // the task finished in. The handle's own sweeper is still half a minute
+    // from its first sweep, so what deletes the row is this call.
+    await sleep(5);
+    expect(await c.sweep()).toBe(1);
+    expect(await c.get(done)).toBeNull();
+    expect((await c.get(live.id))?.status).toBe("queued");
+
+    // Without rules there is nothing to apply, and saying so beats returning 0.
+    const plain = await client();
+    await expect(plain.sweep()).rejects.toThrow(/retention/);
   });
 
   it("stops without leaving a purge behind it", async () => {
@@ -234,6 +270,30 @@ function scriptedStore(...sizes: number[]): TaskStore {
 // Dialect-free: every one of these is about the drain loop's own bookkeeping,
 // which never reaches SQL.
 describe("retention drains", () => {
+  it("waits about half a minute for the first sweep, and never longer than the interval", async () => {
+    const firstNap = async (opts: { intervalMs?: number; firstSweepDelayMs?: number }) => {
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      const sweeper = new RetentionSweeper(scriptedStore(), { olderThanMs: 0, ...opts });
+      try {
+        sweeper.start(); // the loop reaches its first sleep before start() returns
+        return timers.mock.calls.at(-1)?.[1] as number;
+      } finally {
+        timers.mockRestore();
+        await sweeper.stop();
+      }
+    };
+    for (let i = 0; i < 20; i++) {
+      const nap = await firstNap({});
+      expect(nap).toBeGreaterThanOrEqual(15_000);
+      expect(nap).toBeLessThanOrEqual(45_000);
+    }
+    expect(await firstNap({ intervalMs: 20 })).toBe(20);
+    expect(await firstNap({ firstSweepDelayMs: 0 })).toBe(0);
+    expect(() => new RetentionSweeper(scriptedStore(), { olderThanMs: 0, firstSweepDelayMs: -1 })).toThrow(
+      /firstSweepDelayMs/,
+    );
+  });
+
   it("drains a backlog larger than one statement", async () => {
     const sweeper = new RetentionSweeper(scriptedStore(FULL_BATCH, FULL_BATCH, 7), { olderThanMs: 0 });
     expect(await sweeper.sweep()).toBe(2 * FULL_BATCH + 7);

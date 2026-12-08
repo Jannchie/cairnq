@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import random
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -12,6 +13,9 @@ from .store.base import TaskStore, validate_purge_input
 #: of retention never carries more than an hour of extra rows, rare enough that
 #: the sweep is invisible next to the task traffic.
 DEFAULT_INTERVAL_MS = 3_600_000
+#: Roughly how long after start the first sweep runs — see
+#: `Retention.first_sweep_delay_ms`.
+FIRST_SWEEP_DELAY_MS = 30_000
 #: Rows per purge statement. The same bound `purge` defaults to: big enough that a
 #: backlog drains in few statements, small enough that each is a short write.
 DEFAULT_LIMIT = 1_000
@@ -64,12 +68,19 @@ class Retention:
     regardless, since a purge that failed because the database was busy is not a
     reason to stop retaining, so without it a store quietly stops being swept. It
     must not raise.
+
+    `first_sweep_delay_ms` is the delay before the first sweep. Default: about 30
+    seconds, jittered, and never longer than `interval_ms`. Short, because a
+    process that lives less than one interval — a job runner, a deployment that
+    rolls every half hour — would otherwise never sweep at all; not zero, because
+    a purge on every boot is a write burst exactly when the store is busiest.
     """
 
     older_than_ms: int | Mapping[TaskStatus, int] | Sequence[RetentionRule]
     interval_ms: int = DEFAULT_INTERVAL_MS
     limit: int = DEFAULT_LIMIT
     on_error: Callable[[BaseException], None] | None = None
+    first_sweep_delay_ms: int | None = None
 
     def __post_init__(self) -> None:
         rules = self.rules()
@@ -80,6 +91,10 @@ class Retention:
             raise ValueError("retention older_than_ms must name at least one rule")
         if self.interval_ms < 1:
             raise ValueError(f"retention interval_ms must be >= 1, got {self.interval_ms}")
+        if self.first_sweep_delay_ms is not None and self.first_sweep_delay_ms < 0:
+            raise ValueError(
+                f"retention first_sweep_delay_ms must be >= 0, got {self.first_sweep_delay_ms}"
+            )
         # Fail fast on the store's own purge rules (terminal status, cutoff and
         # limit bounds): the sweep runs an hour from now, and its errors only
         # surface via on_error.
@@ -152,8 +167,13 @@ class RetentionSweeper:
     async def _run(self) -> None:
         # Sleep first: a process that restarts often would otherwise purge on
         # every boot, which is a write burst exactly when the store is busiest.
+        # But only briefly the first time — a whole interval (an hour, by
+        # default) before the first sweep means a process that never lives that
+        # long never sweeps.
+        nap = self._first_sweep_delay_ms()
         while not self._stop.is_set():
-            await self._sleep(self._retention.interval_ms)
+            await self._sleep(nap)
+            nap = self._retention.interval_ms
             if self._stop.is_set():
                 return
             try:
@@ -166,6 +186,15 @@ class RetentionSweeper:
                     # the same rule the worker's on_error follows.
                     with contextlib.suppress(BaseException):
                         self._retention.on_error(exc)
+
+    def _first_sweep_delay_ms(self) -> float:
+        explicit = self._retention.first_sweep_delay_ms
+        if explicit is not None:
+            return explicit
+        # Jittered to half as much either way, so replicas booted together do
+        # not all purge in the same second.
+        jittered = FIRST_SWEEP_DELAY_MS * (0.5 + random.random())
+        return min(self._retention.interval_ms, jittered)
 
     async def sweep(self) -> int:
         """Delete everything past the cutoff now, in bounded batches, and return
@@ -192,7 +221,7 @@ class RetentionSweeper:
                 await asyncio.sleep(0)
         return deleted
 
-    async def _sleep(self, ms: int) -> None:
+    async def _sleep(self, ms: float) -> None:
         """Sleep, interruptible by stop() — so closing a handle need not wait out
         a whole interval."""
         try:

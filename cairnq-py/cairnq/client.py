@@ -106,6 +106,16 @@ class CairnQ:
             await self._sweeper.stop()
         await self._store.close()
 
+    async def sweep(self) -> int:
+        """Apply the `retention` rules now, in bounded batches, and return how
+        many rows went — the scheduled sweep on demand: after a backfill, from a
+        maintenance command, or at the end of a process too short-lived for the
+        schedule to reach. Raises without `retention`: there are no rules to
+        apply, and `purge` is the call for a one-off cutoff."""
+        if self._sweeper is None:
+            raise RuntimeError("sweep() applies the `retention` rules, and none are set")
+        return await self._sweeper.sweep()
+
     async def submit(
         self,
         name: str | TaskDef[Any, Any],

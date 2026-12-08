@@ -242,6 +242,11 @@ and a JSON protocol.
   `purge` can (queue, status, name). A one-off drain is `purge()` with the same
   filters.
 
+  The first sweep runs about half a minute after the handle opens and then once
+  per interval (an hour by default), so a process that lives only minutes still
+  sweeps. `await tasks.sweep()` applies the same rules on demand — after a
+  backfill, or as the last step of a short-lived job.
+
 - **Operational visibility**: an `on_error` / `onError` hook on the worker
   reports what the run loop survived (a failed claim, a store write that blew up
   while finalizing) — without it those are silent. `queue_depth(queue,

@@ -102,6 +102,41 @@ async def test_does_not_purge_on_startup(backend):
     assert await client.get(done) is not None
 
 
+# ...but soon after. A whole interval before the first sweep — an hour, by
+# default — meant a process that never lived that long never swept at all.
+async def test_sweeps_soon_after_start_not_a_whole_interval_later(backend):
+    client = await backend.client()
+    done = await _finish_one(client)
+    sweeper = RetentionSweeper(
+        client.store,
+        Retention(older_than_ms=0, interval_ms=3_600_000, first_sweep_delay_ms=20),
+    )
+    sweeper.start()
+    try:
+        await _wait_for(lambda: _is_gone(client, done))
+        assert await client.get(done) is None
+    finally:
+        await sweeper.stop()
+
+
+async def test_applies_the_retention_rules_on_demand_through_the_handle(backend):
+    client = await backend.client(retention=0)
+    done = await _finish_one(client)
+    live = await client.submit("job", {})
+    # A cutoff of 0 means "finished before now", so step past the millisecond
+    # the task finished in. The handle's own sweeper is still half a minute from
+    # its first sweep, so what deletes the row is this call.
+    await asyncio.sleep(0.005)
+    assert await client.sweep() == 1
+    assert await client.get(done) is None
+    assert (await client.get(live.id)).status == "queued"
+
+    # Without rules there is nothing to apply, and saying so beats returning 0.
+    plain = await backend.client()
+    with pytest.raises(RuntimeError, match="retention"):
+        await plain.sweep()
+
+
 async def test_stops_on_close_without_leaving_a_purge_behind(backend):
     client = await backend.client()
     done = await _finish_one(client)
@@ -258,6 +293,31 @@ class _ScriptedStore:
 
 # Dialect-free: every one of these is about the drain loop's own bookkeeping,
 # which never reaches SQL.
+async def test_waits_about_half_a_minute_for_the_first_sweep(monkeypatch):
+    naps: list[float] = []
+
+    async def record(self, ms):
+        naps.append(ms)
+        await self._stop.wait()
+
+    monkeypatch.setattr(RetentionSweeper, "_sleep", record)
+
+    async def first_nap(**options) -> float:
+        sweeper = RetentionSweeper(_ScriptedStore(), Retention(older_than_ms=0, **options))
+        sweeper.start()
+        await asyncio.sleep(0)  # let the loop reach its first sleep
+        await sweeper.stop()
+        return naps[-1]
+
+    for _ in range(20):
+        assert 15_000 <= await first_nap() <= 45_000
+    # Never longer than the interval, and an explicit value is taken as given.
+    assert await first_nap(interval_ms=20) == 20
+    assert await first_nap(first_sweep_delay_ms=0) == 0
+    with pytest.raises(ValueError, match="first_sweep_delay_ms"):
+        Retention(older_than_ms=0, first_sweep_delay_ms=-1)
+
+
 async def test_drains_a_backlog_larger_than_one_statement():
     sweeper = RetentionSweeper(_ScriptedStore(DEFAULT_LIMIT, DEFAULT_LIMIT, 7), Retention(older_than_ms=0))
     assert await sweeper.sweep() == 2 * DEFAULT_LIMIT + 7
