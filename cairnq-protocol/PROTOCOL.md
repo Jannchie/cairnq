@@ -205,7 +205,11 @@ A worker **leases** a task rather than popping it:
   claim counted was interrupted, not failed, so it is not charged — which is
   what keeps a deploy from failing a task submitted with `max_attempts = 1`.
   `progress` / `message` are cleared as on any requeue and `error` is left as
-  the last attempt that actually ended wrote it. A task with a cancel requested
+  the last attempt that actually ended wrote it. `run_at_ms` is kept, so the
+  task returns to the place in the queue it was claimed from rather than to
+  the back — unlike lease recovery, which re-stamps it: an expired lease may
+  mean the task took its worker down, an interrupted one did nothing wrong.
+  A task with a cancel requested
   goes `canceled` instead, attempt unchanged: cancel wins on this path too.
   On Postgres the requeue fires `cairnq_queued`.
 

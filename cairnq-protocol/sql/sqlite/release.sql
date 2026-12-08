@@ -11,6 +11,13 @@
 --      every path out of `running`, this one included.
 --   2. otherwise -> 'queued', claimable at once, with the attempt the claim
 --      counted handed back (`attempt - 1`).
+-- `run_at_ms` is left alone too, and that is the point of it: the task was due
+-- before it was claimed, so it is due now, and keeping the value puts it back
+-- where it stood in the queue. Recovery from an expired lease does the opposite
+-- (re-stamps it, to the back) because a task whose worker died may be what
+-- killed it; a task interrupted by a deploy did nothing to earn the back of a
+-- backlog, and a long one would otherwise restart behind everything submitted
+-- since it began.
 -- `error` is left alone: it still describes the last attempt that actually ended.
 -- progress/message describe the attempt being abandoned, so the requeue clears
 -- them, as every other requeue does.
@@ -21,7 +28,6 @@ set
     worker_id = case when cancel_requested_at_ms is null then null else worker_id end,
     lease_until_ms = null,
     attempt = case when cancel_requested_at_ms is null then attempt - 1 else attempt end,
-    run_at_ms = case when cancel_requested_at_ms is null then :now_ms else run_at_ms end,
     completed_at_ms = case when cancel_requested_at_ms is null then null else :now_ms end,
     progress = case when cancel_requested_at_ms is null then null else progress end,
     message = case when cancel_requested_at_ms is null then null else message end,
