@@ -59,6 +59,10 @@ summarize = TaskDef[dict, dict]("summarize")
 async def handle(ctx, payload): ...
 
 result = await tasks.call(summarize, {"text": text})
+
+task = await tasks.wait(await tasks.submit(summarize, {"text": text}))  # wait takes the task or its id
+if task.failed and task.error:
+    log(task.error["code"], task.error["message"])   # ErrorEnvelope, a TypedDict
 ```
 
 Opt-in: every API still accepts a plain name string (cross-language callers use it).

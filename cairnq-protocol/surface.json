@@ -103,6 +103,7 @@
       "CairnQ",
       "CairnQError",
       "Conflict",
+      "ErrorEnvelope",
       "ListenUnavailable",
       "LostLease",
       "PgExecutor",

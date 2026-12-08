@@ -14,7 +14,7 @@ export { ListenUnavailable } from "./store/pg-executor.js";
 export type { PgExecutor, PgSession, Row } from "./store/pg-executor.js";
 export { createPoolExecutor } from "./store/pg-pool.js";
 export { STATUSES, isTerminalStatus } from "./models.js";
-export type { Task, TaskRef, TaskStatus, TerminalStatus } from "./models.js";
+export type { ErrorEnvelope, Task, TaskRef, TaskStatus, TerminalStatus } from "./models.js";
 export {
   CairnQError,
   AlreadyExists,

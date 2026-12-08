@@ -247,10 +247,22 @@ import { defineTask } from "cairnq";
 export const summarize = defineTask<{ text: string }, { summary: string }>("summarize");
 worker.task(summarize, async (ctx, p) => ({ summary: await llm(p.text) }));
 const { summary } = await tasks.call(summarize, { text });   // typed, no cast
+
+// non-throwing: submit + wait keep the types, `status` narrows result / error
+const done = await tasks.wait(await tasks.submit(summarize, { text }));
+if (done.status === "succeeded") use(done.result.summary);
+else if (done.status === "failed") log(done.error.code);       // ErrorEnvelope
 ```
 
+`result` is typed only under `status === "succeeded"` (else `null`); `error` is an
+`ErrorEnvelope` under `"failed"` and nullable otherwise — a task that succeeded on
+a later attempt keeps the earlier attempt's error. By id or key there is no
+definition to infer from: `tasks.get<In, Out>(id)` (same for `getByKey` / `wait` /
+`waitByKey`).
+
 Python: `TaskDef[dict, dict]("summarize")`, passed the same way to `@worker.task(…)`
-and `call(…)`. Opt-in — every API still takes a plain name string, which is what a
+and `call(…)`, whose return a type checker reads off the definition; `task.error`
+is the `ErrorEnvelope` `TypedDict`, and `wait` takes a task or an id. Opt-in — every API still takes a plain name string, which is what a
 cross-language caller uses.
 
 ## Reference

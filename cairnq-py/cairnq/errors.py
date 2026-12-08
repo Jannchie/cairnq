@@ -4,6 +4,7 @@ at the SDK boundary."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ._ids import now_ms
@@ -136,9 +137,9 @@ class TaskFailed(CairnQError):
     TaskTimeout — the handle for `get` or `retry`. It is None only on an error
     built from a bare envelope, with no task to name."""
 
-    def __init__(self, error: dict[str, Any] | None, task_id: str | None = None):
+    def __init__(self, error: Mapping[str, Any] | None, task_id: str | None = None):
         self.task_id = task_id
-        self.error = error or {}
+        self.error: Mapping[str, Any] = error or {}
         self.type = self.error.get("type", "TaskError")
         self.code = self.error.get("code", "task_error")
         self.message = self.error.get("message", "task failed")

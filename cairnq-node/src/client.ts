@@ -119,7 +119,7 @@ export class CairnQ {
    * target queue is at its limit, and raises QueueFull if it stays there for
    * `maxQueueWaitMs` — a soft limit across several producers. */
   submit(name: string, payload?: unknown, opts?: SubmitOptions): Promise<Task>;
-  submit<P, R>(task: TaskDef<P, R>, payload?: P, opts?: SubmitOptions): Promise<Task>;
+  submit<P, R>(task: TaskDef<P, R>, payload?: P, opts?: SubmitOptions): Promise<Task<P, R>>;
   submit(task: string | TaskDef, payload?: unknown, opts: SubmitOptions = {}): Promise<Task> {
     // Fields picked explicitly rather than spread, so the type is the truth:
     // store-level SubmitInput accepts more (parentId and friends, which
@@ -145,11 +145,11 @@ export class CairnQ {
     return this._store.queueDepth(queue, maxDepth);
   }
 
-  get(taskId: string): Promise<Task | null> {
+  get<P = any, R = any>(taskId: string): Promise<Task<P, R> | null> {
     return this._store.get(taskId);
   }
 
-  getByKey(key: string): Promise<Task | null> {
+  getByKey<P = any, R = any>(key: string): Promise<Task<P, R> | null> {
     return this._store.getByKey(key);
   }
 
@@ -210,8 +210,15 @@ export class CairnQ {
 
   /** Wait for a task to finish. Resolves with the terminal Task (any status);
    * throws TaskTimeout without stopping the task, so `wait(err.taskId)` picks the
-   * same wait back up — from another process, or after a longer deadline. */
-  wait(taskId: string, opts: WaitOptions = {}): Promise<Task> {
+   * same wait back up — from another process, or after a longer deadline.
+   *
+   * Takes the id, or the task `submit` returned — in which case the terminal
+   * task carries the same payload and result types, and checking its `status`
+   * is all it takes to read `result` or `error` without a cast. */
+  wait<P = any, R = any>(taskId: string, opts?: WaitOptions): Promise<Task<P, R>>;
+  wait<P, R>(task: Task<P, R>, opts?: WaitOptions): Promise<Task<P, R>>;
+  wait(task: string | Task, opts: WaitOptions = {}): Promise<Task> {
+    const taskId = typeof task === "string" ? task : task.id;
     // `??`, not a spread default: a caller forwarding `timeoutMs: undefined`
     // (call() does) must still get the default, and a spread would override it.
     return pollWait(this._store, taskId, {
@@ -225,7 +232,7 @@ export class CairnQ {
    * that held it is gone. Re-resolves the key on each poll, so a `replace`
    * landing mid-wait moves the wait onto the new task, and a key with no task
    * yet is waited for rather than rejected. */
-  waitByKey(key: string, opts: WaitOptions = {}): Promise<Task> {
+  waitByKey<P = any, R = any>(key: string, opts: WaitOptions = {}): Promise<Task<P, R>> {
     return pollWaitByKey(this._store, key, {
       ...opts,
       timeoutMs: opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
