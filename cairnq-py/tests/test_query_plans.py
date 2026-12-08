@@ -149,6 +149,17 @@ def test_purge_unfiltered_reads_in_completion_order(planned):
     assert "TEMP B-TREE" not in got, f"purge now sorts instead of reading in order: {got}"
 
 
+def test_queue_depth_stays_bounded(planned):
+    """queue_depth exists to be affordable to ask often: it must read at most
+    :max_depth index entries, never count the whole backlog."""
+    got = plan(planned, "queue_depth", {"queue": "default", "max_depth": 100})
+    # Either claim index serves it — both lead with (queue, status), and which one
+    # SQLite picks as the cheaper cover is not the property worth pinning. That
+    # the probe is a SEARCH on that prefix rather than a scan of the table is.
+    assert "cairnq_tasks_claim" in got, got
+    assert "SCAN cairnq_tasks" not in got, f"queue_depth now scans the table: {got}"
+
+
 def test_deleting_a_task_finds_its_keys_by_index(planned):
     """`on delete cascade` makes every deleted task look up its key rows by
     `task_id`. SQLite does not index the referencing side of a foreign key
@@ -165,14 +176,3 @@ def test_deleting_a_task_finds_its_keys_by_index(planned):
     )
     assert "cairnq_task_keys_task_idx" in got, got
     assert "SCAN cairnq_task_keys" not in got, f"the cascade reads every key: {got}"
-
-
-def test_queue_depth_stays_bounded(planned):
-    """queue_depth exists to be affordable to ask often: it must read at most
-    :max_depth index entries, never count the whole backlog."""
-    got = plan(planned, "queue_depth", {"queue": "default", "max_depth": 100})
-    # Either claim index serves it — both lead with (queue, status), and which one
-    # SQLite picks as the cheaper cover is not the property worth pinning. That
-    # the probe is a SEARCH on that prefix rather than a scan of the table is.
-    assert "cairnq_tasks_claim" in got, got
-    assert "SCAN cairnq_tasks" not in got, f"queue_depth now scans the table: {got}"
