@@ -430,6 +430,17 @@ settle itself is settled by how the call ended.**
 | returns | `succeeded` |
 | throws / raises anything | retryable `fail`, each with its own backoff |
 | throws / raises `TaskError(retryable=false)` | permanent `fail` |
+| throws / raises `LostLease` | retryable `fail` for every task **except the one that lost its lease**, which is left alone |
+
+`LostLease` is the one error that is about a single task. It means a write
+through one context was refused because that task is no longer this worker's,
+so nothing more can be recorded for it — and nothing is. It says nothing about
+the rest of the batch, which still hold their leases and are failed like the
+leftovers of any other error. (An SDK that instead records nothing for the whole
+call leaves them `running` with no heartbeat until each lease expires.) A write
+to a task the handler itself already settled is a different thing and has its
+own error, `AlreadySettled`: the task was finished, not taken, and the context
+is not marked lease-lost.
 
 A returned map of `task_id -> result` fills in results for the leftovers; anything
 else returned is ignored, and unmentioned tasks succeed with no result.

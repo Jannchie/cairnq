@@ -6,7 +6,7 @@ from typing import Any
 
 from ._backoff import DEFAULT_RETRY_BACKOFF_MAX_MS, DEFAULT_RETRY_BACKOFF_MS, fail_delay_ms
 from ._wait import DEFAULT_POLL_MS, poll_wait
-from .errors import LostLease, as_envelope
+from .errors import AlreadySettled, LostLease, as_envelope
 from .models import Task, TaskDef, task_name
 from .store.base import TaskStore
 
@@ -151,10 +151,12 @@ class TaskContext:
         # Settled: the task is terminal, so the statement would match no row and
         # come back as a lost lease — telling the handler "another worker took
         # this" when the truth is "you already finished it", and flipping
-        # `lost_lease` on the way. Refuse here instead, without the round trip
-        # and without corrupting the lease state.
+        # `lost_lease` on the way. Refuse here instead, without the round trip,
+        # without corrupting the lease state, and under its own name: a
+        # LostLease would also tell the worker to leave this task alone, which
+        # is right for a lease and wrong for this.
         if self._settled:
-            raise LostLease(self._task.id)
+            raise AlreadySettled(self._task.id)
         try:
             return self._observe(await write())
         except LostLease:
