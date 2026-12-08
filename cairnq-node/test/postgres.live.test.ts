@@ -42,6 +42,15 @@ suite("postgres live", () => {
     await client.close();
   });
 
+  it("indexes the key table's foreign key", async () => {
+    // Migration 0011. Postgres does not index the referencing side of a foreign
+    // key, so the cascade behind every purged task read the whole key table.
+    const { rows } = await admin.query(
+      "select indexname from pg_indexes where tablename = 'cairnq_task_keys'",
+    );
+    expect(rows.map((r) => r.indexname)).toContain("cairnq_task_keys_task_idx");
+  });
+
   it("round-trips a null/nested/unicode payload and jsonb result", async () => {
     const payload = { a: null, nested: { x: [1, 2, 3] }, u: "café — 日本語", empty: {} };
     const t = await client.submit("job", payload);

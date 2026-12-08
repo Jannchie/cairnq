@@ -38,6 +38,24 @@ async def pg_client():
         await client.close()
 
 
+async def test_the_key_tables_foreign_key_is_indexed(pg_client):
+    """Migration 0011. Postgres does not index the referencing side of a foreign
+    key, so the cascade behind every purged task read the whole key table."""
+    import asyncpg
+
+    admin = await asyncpg.connect(DSN)
+    try:
+        indexes = {
+            r["indexname"]
+            for r in await admin.fetch(
+                "select indexname from pg_indexes where tablename = 'cairnq_task_keys'"
+            )
+        }
+    finally:
+        await admin.close()
+    assert "cairnq_task_keys_task_idx" in indexes
+
+
 async def test_json_round_trip(pg_client):
     payload = {"a": None, "nested": {"x": [1, 2, 3]}, "u": "café — 日本語", "empty": {}}
     t = await pg_client.submit("job", payload)

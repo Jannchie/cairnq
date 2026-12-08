@@ -149,6 +149,24 @@ def test_purge_unfiltered_reads_in_completion_order(planned):
     assert "TEMP B-TREE" not in got, f"purge now sorts instead of reading in order: {got}"
 
 
+def test_deleting_a_task_finds_its_keys_by_index(planned):
+    """`on delete cascade` makes every deleted task look up its key rows by
+    `task_id`. SQLite does not index the referencing side of a foreign key
+    itself, and neither does Postgres, so without migration 0011 each task purge
+    removes costs one full read of the key table — 5.25s to purge 1000 tasks
+    behind 100k keys, against 0.006s with the index.
+
+    EXPLAIN does not show the cascade, so this asks about the lookup it runs."""
+    got = " | ".join(
+        r[3]
+        for r in planned.execute(
+            "explain query plan select 1 from cairnq_task_keys where task_id = ?", ("id1",)
+        )
+    )
+    assert "cairnq_task_keys_task_idx" in got, got
+    assert "SCAN cairnq_task_keys" not in got, f"the cascade reads every key: {got}"
+
+
 def test_queue_depth_stays_bounded(planned):
     """queue_depth exists to be affordable to ask often: it must read at most
     :max_depth index entries, never count the whole backlog."""
