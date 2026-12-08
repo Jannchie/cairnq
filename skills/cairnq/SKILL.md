@@ -61,7 +61,7 @@ TS: `worker.task("summarize", async (ctx, payload) => {…})`, or `worker.task(f
 `resources`, `on_error`. `serve()` owns the process and its signals; `run()` / `background()`
 embed the worker in an event loop you manage.
 
-**`ctx`:** `payload`, `attempt`, `taskId`, `name`, `queue`, `metadata`, `rootId`,
+**`ctx`:** `payload`, `attempt`, `maxAttempts`, `taskId`, `name`, `queue`, `metadata`, `rootId`,
 `correlationId`; `await ctx.progress(value, msg)` (null = leave that field alone);
 `await ctx.canceled()`; `await ctx.submit(name, payload)` for a child task
 (parent/root/correlation wired automatically). Heartbeats are automatic — call

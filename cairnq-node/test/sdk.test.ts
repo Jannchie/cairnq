@@ -159,6 +159,44 @@ describe("client/worker", () => {
     expect(attempts).toEqual([1]); // failed permanently, not retried
   });
 
+  it("names the failed task on TaskFailed, as TaskCanceled and TaskTimeout do", async () => {
+    const worker = Worker.sqlite(dbPath, { queues: ["default"], pollIntervalMs: 20 });
+    worker.task("bad", async () => {
+      throw new TaskError("bad input", { retryable: false });
+    });
+    const err = await worker
+      .background(() => client.call("bad", {}, { key: "bad:1", timeoutMs: 3000, pollMs: 20 }))
+      .catch((e) => e as TaskFailed);
+    expect(err).toBeInstanceOf(TaskFailed);
+    // The handle a caller needs to look the failure up or retry it.
+    expect(err.taskId).toBe((await client.getByKey("bad:1"))?.id);
+    // Built from a bare envelope there is no task to name.
+    expect(new TaskFailed({ message: "x" }).taskId).toBeNull();
+  });
+
+  it("tells a handler how many attempts its task has", async () => {
+    const worker = Worker.sqlite(dbPath, {
+      queues: ["default"],
+      pollIntervalMs: 20,
+      retryBackoffMs: 0,
+    });
+    const seen: Array<[number, number]> = [];
+    worker.task("flaky", async (ctx) => {
+      seen.push([ctx.attempt, ctx.maxAttempts]);
+      // What the value is for: knowing this attempt is the last one.
+      if (ctx.attempt < ctx.maxAttempts) throw new Error("boom");
+      return { ok: true };
+    });
+    const result = await worker.background(() =>
+      client.call("flaky", {}, { maxAttempts: 2, timeoutMs: 5000, pollMs: 20 }),
+    );
+    expect(result).toEqual({ ok: true });
+    expect(seen).toEqual([
+      [1, 2],
+      [2, 2],
+    ]);
+  });
+
   it("registers a handler under its function name and defaults payload to {}", async () => {
     const worker = Worker.sqlite(dbPath, { queues: ["default"], pollIntervalMs: 20 });
     worker.task(async function ping(ctx) {

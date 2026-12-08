@@ -141,6 +141,45 @@ async def test_task_error_is_non_retryable(client, db_path):
     assert attempts == [1]  # failed permanently, not retried to max_attempts
 
 
+async def test_task_failed_names_the_failed_task(client, db_path):
+    worker = Worker.sqlite(db_path, queues=["default"], poll_interval_ms=20)
+
+    @worker.task("bad")
+    async def bad(ctx):
+        raise TaskError("bad input", retryable=False)
+
+    async with worker.background():
+        with pytest.raises(TaskFailed) as excinfo:
+            await client.call("bad", {}, key="bad:1", timeout_ms=3000, poll_ms=20)
+
+    # The handle a caller needs to look the failure up or retry it — the same
+    # one TaskCanceled and TaskTimeout carry.
+    assert excinfo.value.task_id == (await client.get_by_key("bad:1")).id
+    # Built from a bare envelope there is no task to name.
+    assert TaskFailed({"message": "x"}).task_id is None
+
+
+async def test_a_handler_knows_how_many_attempts_its_task_has(client, db_path):
+    worker = Worker.sqlite(
+        db_path, queues=["default"], poll_interval_ms=20, retry_backoff_ms=0
+    )
+    seen = []
+
+    @worker.task("flaky")
+    async def flaky(ctx):
+        seen.append((ctx.attempt, ctx.max_attempts))
+        # What the value is for: knowing this attempt is the last one.
+        if ctx.attempt < ctx.max_attempts:
+            raise RuntimeError("boom")
+        return {"ok": True}
+
+    async with worker.background():
+        result = await client.call("flaky", {}, max_attempts=2, timeout_ms=5000, poll_ms=20)
+
+    assert result == {"ok": True}
+    assert seen == [(1, 2), (2, 2)]
+
+
 async def test_bare_task_decorator_uses_function_name(client, db_path):
     worker = Worker.sqlite(db_path, queues=["default"], poll_interval_ms=20)
 

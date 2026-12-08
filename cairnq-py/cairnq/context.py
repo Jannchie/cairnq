@@ -64,6 +64,12 @@ class TaskContext:
         return self._task.attempt
 
     @property
+    def max_attempts(self) -> int:
+        """The attempts this task was submitted with; `attempt == max_attempts`
+        is the last one — a retryable failure now is final."""
+        return self._task.max_attempts
+
+    @property
     def worker_id(self) -> str:
         return self._worker_id
 

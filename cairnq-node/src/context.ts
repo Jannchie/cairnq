@@ -61,6 +61,11 @@ export class TaskContext {
   get attempt(): number {
     return this.task.attempt;
   }
+  /** The attempts this task was submitted with; `attempt === maxAttempts` is the
+   * last one — a retryable failure now is final. */
+  get maxAttempts(): number {
+    return this.task.max_attempts;
+  }
   get metadata(): any {
     return this.task.metadata;
   }
