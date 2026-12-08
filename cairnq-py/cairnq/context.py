@@ -103,6 +103,11 @@ class TaskContext:
         return self._lease_lost.is_set()
 
     @property
+    def lease_lost(self) -> asyncio.Event:
+        """Set when the lease is lost. Await it to race a handler against it."""
+        return self._lease_lost
+
+    @property
     def stopping(self) -> bool:
         """True once the worker running this task has been asked to stop. The
         task is still this handler's: a long one should take it as the cue to
@@ -111,11 +116,6 @@ class TaskContext:
         which point `lost_lease` turns true. A plain attribute read, so a sync
         handler running in a thread can poll it."""
         return self._is_stopping()
-
-    @property
-    def lease_lost(self) -> asyncio.Event:
-        """Set when the lease is lost. Await it to race a handler against it."""
-        return self._lease_lost
 
     def _mark_lease_lost(self) -> None:
         """Internal: called by the worker when an owned write reports lease loss."""

@@ -101,6 +101,11 @@ export class TaskContext {
     return this.leaseLost;
   }
 
+  /** Aborts when the lease is lost. Pass it to fetch / any AbortSignal-aware API. */
+  get signal(): AbortSignal {
+    return this.abort.signal;
+  }
+
   /**
    * True once the worker running this task has been asked to stop. The task
    * is still this handler's: a long one should take it as the cue to finish up
@@ -110,11 +115,6 @@ export class TaskContext {
    */
   get stopping(): boolean {
     return this.isStopping();
-  }
-
-  /** Aborts when the lease is lost. Pass it to fetch / any AbortSignal-aware API. */
-  get signal(): AbortSignal {
-    return this.abort.signal;
   }
 
   /** @internal Called by the worker when an owned write reports a lost lease. */
