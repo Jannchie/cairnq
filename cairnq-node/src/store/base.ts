@@ -157,10 +157,14 @@ export type Conflict = (typeof CONFLICTS)[number];
  * the key as free again, while `reuse-succeeded` reads a succeeded task as a
  * cached result. Neither ever hands back a failed or canceled one, which would
  * poison the key for every later submit (see PROTOCOL.md "Key conflict").
+ *
+ * A running task whose cancellation has been requested is the same case one
+ * step earlier: cancel wins over every outcome, so it can only end `canceled`,
+ * and handing it back would give the caller a task that is already lost.
  */
-function reusable(conflict: Conflict, status: TaskStatus): boolean {
+function reusable(conflict: Conflict, status: TaskStatus, cancelRequested = false): boolean {
   if (conflict === "replace") return false;
-  if (!isTerminalStatus(status)) return true;
+  if (!isTerminalStatus(status)) return !cancelRequested;
   return conflict === "reuse-succeeded" && status === "succeeded";
 }
 
@@ -526,7 +530,8 @@ export abstract class TaskStore {
         const current = (await fetch("get", { id: existing[0].task_id }))[0];
         if (current) {
           if (conflict === "reject") throw new AlreadyExists(key);
-          if (reusable(conflict, current.status as TaskStatus)) return this.toTask(current);
+          const doomed = current.cancel_requested_at_ms != null;
+          if (reusable(conflict, current.status as TaskStatus, doomed)) return this.toTask(current);
           // The strategy declined the recorded task, so the key repoints to the
           // fresh one inserted below. Cancel only what is still live: a terminal
           // task has nothing to stop, and cancelling it would rewrite a settled

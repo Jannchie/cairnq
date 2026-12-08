@@ -1,0 +1,25 @@
+{
+  "name": "key_reuse_cancel_requested",
+  "description": "A running task whose cancellation was requested can only end 'canceled' (cancel wins), so neither reuse strategy hands it back: the submit inserts a new task and repoints the key, and the doomed task still finalizes as canceled. 'reject' is unaffected — the key exists.",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {}, "key": "A", "conflict": "reuse" }, "save": "t1" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "expect": { "length": 1 } },
+    { "op": "cancel", "args": { "id": "$t1.id" }, "expect": { "equals": { "status": "running" } } },
+
+    { "op": "submit", "args": { "name": "job", "payload": {}, "key": "A", "conflict": "reject" }, "expectError": "AlreadyExists" },
+
+    { "op": "submit", "args": { "name": "job", "payload": {}, "key": "A", "conflict": "reuse" }, "save": "t2", "expect": { "equals": { "status": "queued" } } },
+    { "op": "expect", "target": "$t2.id", "notEqualsRef": "$t1.id" },
+    { "op": "get_by_key", "args": { "key": "A" }, "save": "cur" },
+    { "op": "expect", "target": "$cur.id", "equalsRef": "$t2.id" },
+
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w2", "lease_ms": 5000 }, "expect": { "length": 1 } },
+    { "op": "cancel", "args": { "id": "$t2.id" }, "expect": { "equals": { "status": "running" } } },
+    { "op": "submit", "args": { "name": "job", "payload": {}, "key": "A", "conflict": "reuse-succeeded" }, "save": "t3", "expect": { "equals": { "status": "queued" } } },
+    { "op": "expect", "target": "$t3.id", "notEqualsRef": "$t2.id" },
+
+    { "op": "complete", "args": { "id": "$t1.id", "worker_id": "w1", "result": { "ok": true } }, "expect": { "equals": { "status": "canceled" } } },
+    { "op": "get_by_key", "args": { "key": "A" }, "save": "last" },
+    { "op": "expect", "target": "$last.id", "equalsRef": "$t3.id" }
+  ]
+}

@@ -275,6 +275,15 @@ statement snapshots). Pinned by `key_reuse_after_purge`.
 >
 > Pinned by `key_reuse_terminal`, `key_reuse_succeeded` and `key_reuse_failed`.
 
+> **A cancel-requested task counts as finished.** A `running` task with
+> `cancel_requested_at_ms` set has one possible ending — cancel wins over every
+> outcome — so `reuse` and `reuse-succeeded` treat it as they treat a `canceled`
+> one: insert a new task and repoint the key. Handing it back would give the
+> caller a task that is already lost, and every submit under that key would keep
+> receiving it until the handler noticed. `reject` still raises: the key exists.
+>
+> Pinned by `key_reuse_cancel_requested`.
+
 ## Operations
 
 Client-side (API role): `submit`, `get`, `get_by_key`, `get_status`,

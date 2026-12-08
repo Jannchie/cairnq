@@ -47,7 +47,7 @@ Conflict = Literal["reuse", "reuse-succeeded", "reject", "replace"]
 CONFLICTS: tuple[Conflict, ...] = get_args(Conflict)
 
 
-def _reusable(conflict: Conflict, status: TaskStatus) -> bool:
+def _reusable(conflict: Conflict, status: TaskStatus, cancel_requested: bool = False) -> bool:
     """Whether a keyed submit's strategy accepts the task the key already points
     at.
 
@@ -57,11 +57,15 @@ def _reusable(conflict: Conflict, status: TaskStatus) -> bool:
     the key as free again, while `reuse-succeeded` reads a succeeded task as a
     cached result. Neither ever hands back a failed or canceled one, which would
     poison the key for every later submit (see PROTOCOL.md "Key conflict").
+
+    A running task whose cancellation has been requested is the same case one
+    step earlier: cancel wins over every outcome, so it can only end `canceled`,
+    and handing it back would give the caller a task that is already lost.
     """
     if conflict == "replace":
         return False
     if not is_terminal_status(status):
-        return True
+        return not cancel_requested
     return conflict == "reuse-succeeded" and status == "succeeded"
 
 SUPPORTED_PROTOCOL_MAJOR = 1
@@ -411,7 +415,8 @@ class TaskStore(ABC):
                 if rows:
                     if conflict == "reject":
                         raise AlreadyExists(key)
-                    if _reusable(conflict, rows[0]["status"]):
+                    doomed = rows[0]["cancel_requested_at_ms"] is not None
+                    if _reusable(conflict, rows[0]["status"], doomed):
                         return self._to_task(rows[0])
                     # The strategy declined the recorded task, so the key repoints
                     # to the fresh one inserted below. Cancel only what is still
