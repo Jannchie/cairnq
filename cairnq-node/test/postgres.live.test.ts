@@ -139,6 +139,40 @@ suite("postgres live", () => {
     ).rejects.toBeInstanceOf(LostLease);
   });
 
+  // The wait loop spends part of every beat reading the status rather than
+  // waiting. A task that finishes during that round trip has sent its one
+  // notification before the loop gets round to listening, and the loop used to
+  // sleep a whole interval on a task that was already done. The stub finishes
+  // the task inside the first probe and hands back the stale answer, which is
+  // that race with the timing pinned.
+  for (const mode of ["id", "key"] as const) {
+    it(`keeps a completion that lands while wait is reading the status (by ${mode})`, async () => {
+      const store = client.store;
+      const t = await client.submit("job", {}, { key: "k" });
+      await store.claim({ queues: ["default"], workerId: "w1", leaseMs: 5000 });
+      void store.taskDoneWake(t.id, 0); // starts the LISTEN connection
+      await waitFor(() => (store as unknown as { listener: unknown }).listener != null);
+
+      const probe = mode === "id" ? "getStatus" : "getStatusByKey";
+      const realProbe = store[probe].bind(store);
+      let finished = false;
+      store[probe] = async (subject: string) => {
+        const ref = await realProbe(subject);
+        if (!finished) {
+          finished = true;
+          await store.complete({ taskId: t.id, workerId: "w1", result: { ok: true } });
+          await sleep(200); // the notification arrives; nobody is waiting on it
+        }
+        return ref;
+      };
+      const opts = { timeoutMs: 10_000, pollMs: 4_000, maxPollMs: 4_000 };
+      const t0 = Date.now();
+      const done = await (mode === "id" ? client.wait(t.id, opts) : client.waitByKey("k", opts));
+      expect(done.status).toBe("succeeded");
+      expect(Date.now() - t0).toBeLessThan(2_000);
+    }, 15_000);
+  }
+
   it("wakes the worker and the waiter by NOTIFY, beating the poll floor", async () => {
     // Poll intervals are set far above the assertion, so finishing in time is
     // only possible if LISTEN/NOTIFY cut both sleeps short: the worker's idle

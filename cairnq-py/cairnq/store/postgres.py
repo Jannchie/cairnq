@@ -27,6 +27,7 @@ from .pg_pool import check_schema_name, create_pool_executor
 from .base import (
     COMMENT,
     NAMED,
+    DoneWatch,
     Fetch,
     TaskStore,
     check_protocol_version,
@@ -69,6 +70,27 @@ def to_positional(sql: str, params: dict[str, Any]) -> tuple[str, list[Any]]:
     superset."""
     text, order = positional_statement(sql)
     return text, [params[n] for n in order]
+
+
+class _PushedDoneWatch(DoneWatch):
+    """A watch on a store that pushes: `fired` is set by a notification for the
+    task that arrives while nobody is waiting on it."""
+
+    def __init__(self, store: PostgresStore, task_id: str) -> None:
+        super().__init__(store, task_id)
+        self._pg = store
+        self.fired = False
+
+    async def wait(self, timeout_ms: int) -> None:
+        # Without a live listener nothing was pushed, so there is nothing to
+        # skip the sleep for.
+        if not self.fired or not self._pg._listener_ready():
+            await self._store.task_done_wake(self._task_id, timeout_ms)
+        # Whatever arrived up to here is covered by the read that follows.
+        self.fired = False
+
+    def close(self) -> None:
+        self._pg._drop_done_watch(self)
 
 
 class PostgresStore(TaskStore):
@@ -140,6 +162,8 @@ class PostgresStore(TaskStore):
         self._wakeable_queues: set[str] = set()
         self._queued_event = asyncio.Event()
         self._done_waiters: dict[str, set[asyncio.Event]] = {}
+        # Open watches per task id — see task_done_watch.
+        self._done_watches: dict[str, set[_PushedDoneWatch]] = {}
 
     # ------------------------------------------------------------------ setup
     async def connect(self) -> None:
@@ -342,6 +366,27 @@ class PostgresStore(TaskStore):
             if not waiters:
                 self._done_waiters.pop(task_id, None)
 
+    def task_done_watch(self, task_id: str) -> DoneWatch:
+        """`task_done_wake` only hears a notification that lands while it is
+        waiting, and a wait loop spends part of every beat not waiting: it is
+        reading the status. A task that finished during that round trip notified
+        nobody, and the loop then slept its whole interval on a task that was
+        already done — up to `max_poll_ms`, which callers raise precisely because
+        they trust the push. The watch is registered before the first read and
+        remembers a notification that arrives between waits, so the next `wait`
+        returns at once and the re-read sees the result."""
+        self._listener_ready()  # start LISTEN now rather than at the first wait
+        watch = _PushedDoneWatch(self, task_id)
+        self._done_watches.setdefault(task_id, set()).add(watch)
+        return watch
+
+    def _drop_done_watch(self, watch: _PushedDoneWatch) -> None:
+        watches = self._done_watches.get(watch._task_id)
+        if watches is not None:
+            watches.discard(watch)
+            if not watches:
+                self._done_watches.pop(watch._task_id, None)
+
     def _listener_ready(self) -> bool:
         """True once the LISTEN connection is up; starts connecting it
         otherwise (respecting the transient-failure backoff). Callers fall back
@@ -409,6 +454,8 @@ class PostgresStore(TaskStore):
         elif channel == DONE_CHANNEL and payload:
             for event in self._done_waiters.get(payload, ()):
                 event.set()
+            for watch in self._done_watches.get(payload, ()):
+                watch.fired = True
 
     def _on_listener_lost(self) -> None:
         # A dropped listener degrades to polling; the next wake call reconnects.

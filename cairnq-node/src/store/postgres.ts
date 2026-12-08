@@ -3,6 +3,7 @@ import { loadMigrations, loadStatements } from "../sql.js";
 import {
   checkProtocolVersion,
   COMMENT,
+  type DoneWatch,
   type Fetch,
   NAMED,
   type Params,
@@ -376,6 +377,42 @@ export class PostgresStore extends TaskStore {
   taskDoneWake(taskId: string, timeoutMs: number): Promise<void> {
     if (!this.listenerReady()) return super.taskDoneWake(taskId, timeoutMs);
     return this.wakeOn(`done:${taskId}`, timeoutMs);
+  }
+
+  /**
+   * `taskDoneWake` only hears a notification that lands while it is waiting,
+   * and a wait loop spends part of every beat not waiting: it is reading the
+   * status. A task that finished during that round trip notified nobody, and
+   * the loop then slept its whole interval on a task that was already done —
+   * up to `maxPollMs`, which callers raise precisely because they trust the
+   * push. The watch is registered before the first read and remembers a
+   * notification that arrives between waits, so the next `wait` returns at once
+   * and the re-read sees the result.
+   */
+  taskDoneWatch(taskId: string): DoneWatch {
+    this.listenerReady(); // start LISTEN now rather than at the first wait
+    const key = `done:${taskId}`;
+    let fired = false;
+    const mark = () => {
+      fired = true;
+    };
+    let set = this.waiters.get(key);
+    if (!set) this.waiters.set(key, (set = new Set()));
+    const peers = set;
+    peers.add(mark);
+    return {
+      wait: async (timeoutMs) => {
+        // Without a live listener nothing was pushed, and a mark left by the
+        // listener going away is not a reason to skip the sleep.
+        if (!fired || !this.listenerReady()) await this.taskDoneWake(taskId, timeoutMs);
+        // Whatever arrived up to here is covered by the read that follows.
+        fired = false;
+      },
+      close: () => {
+        peers.delete(mark);
+        if (peers.size === 0 && this.waiters.get(key) === peers) this.waiters.delete(key);
+      },
+    };
   }
 
   /** A promise resolving on notification-or-timeout, deregistering either way.
