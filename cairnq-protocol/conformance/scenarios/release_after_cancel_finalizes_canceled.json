@@ -1,0 +1,11 @@
+{
+  "name": "release_after_cancel_finalizes_canceled",
+  "description": "Cancel wins on every path out of running, release included: a released task with a cancel requested ends canceled, is not requeued, and keeps its attempt",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {} }, "save": "t" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c", "expect": { "length": 1 } },
+    { "op": "cancel", "args": { "id": "$t.id" }, "save": "x", "expect": { "equals": { "status": "running" } } },
+    { "op": "release", "args": { "id": "$t.id", "worker_id": "w1" }, "save": "r", "expect": { "equals": { "status": "canceled", "attempt": 1 }, "notNull": ["completed_at_ms"], "isNull": ["lease_until_ms"] } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w2", "lease_ms": 5000 }, "save": "c2", "expect": { "length": 0 } }
+  ]
+}

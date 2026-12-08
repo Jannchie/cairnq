@@ -306,6 +306,10 @@ class Worker:
         retry_backoff_ms: int = DEFAULT_RETRY_BACKOFF_MS,
         retry_backoff_max_ms: int = DEFAULT_RETRY_BACKOFF_MAX_MS,
         max_run_ms: int | None = None,
+        #: How long `stop()` lets running handlers finish when it is not given a
+        #: `grace_ms` of its own — which is how `serve()` stops on SIGINT/SIGTERM
+        #: and how `background()` stops on exit. None waits without limit.
+        stop_grace_ms: int | None = None,
         resources: dict[str, int] | None = None,
         # Backpressure is accepted here too, not only on CairnQ: a handler
         # spawning children through TaskContext.submit is a producer, and in a
@@ -317,6 +321,8 @@ class Worker:
     ):
         if max_run_ms is not None and max_run_ms <= 0:
             raise ValueError(f"max_run_ms must be > 0, got {max_run_ms}")
+        if stop_grace_ms is not None and stop_grace_ms < 0:
+            raise ValueError(f"stop_grace_ms must be >= 0, got {stop_grace_ms}")
         for resource, capacity in (resources or {}).items():
             if capacity < 1:
                 raise ValueError(
@@ -338,6 +344,17 @@ class Worker:
         # task `running` (and its concurrency slot) forever — cancel can't help,
         # cooperative checks need a live handler. None disables the ceiling.
         self._max_run_ms = max_run_ms
+        # The grace period of a stop: the default, when the one in force ends
+        # (loop time), and an event that wakes the drain when a later stop()
+        # shortens it.
+        self._stop_grace_ms = stop_grace_ms
+        self._grace_deadline: float | None = None
+        self._grace_changed = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._has_run = False
+        # The contexts of each call in flight, by the asyncio task running it —
+        # what a stop whose grace ran out has to release.
+        self._live: dict[asyncio.Task, list[TaskContext]] = {}
         # Which names draw together, what each draw spends, and whose turn it is.
         # Capacities are the declared resources: ceilings several names may draw
         # from, which is what expresses "these handlers share one GPU" without
@@ -479,7 +496,28 @@ class Worker:
         )
         self._planner.rebuild(self._handlers)
 
-    def stop(self) -> None:
+    def stop(self, *, grace_ms: int | None = None) -> None:
+        """Stop claiming, and return from `run()` once the handlers in flight are
+        done. Handlers see `ctx.stopping` turn true.
+
+        Without `grace_ms` (and with no `stop_grace_ms` on the worker) that wait
+        has no limit. With one, a handler still running when it ends is abandoned
+        and its task **released**: back to `queued`, claimable at once, the
+        interrupted attempt not counted — so a deploy does not cost a task an
+        attempt, or fail one submitted with `max_attempts=1`. The abandoned
+        handler is treated as one that hit `max_run_ms`: an async handler is
+        cancelled, `ctx.lost_lease` turns true and its writes raise LostLease. A
+        sync handler's thread cannot be interrupted and runs to its end, so it
+        should watch `ctx.stopping`. `grace_ms=0` releases everything at once.
+
+        Calling it again can only shorten the wait, never extend it. A stopped
+        worker does not run again."""
+        grace = self._stop_grace_ms if grace_ms is None else grace_ms
+        if grace is not None and self._loop is not None:
+            deadline = self._loop.time() + max(0, grace) / 1000
+            if self._grace_deadline is None or deadline < self._grace_deadline:
+                self._grace_deadline = deadline
+                self._grace_changed.set()
         self._stop.set()
 
     async def close(self) -> None:
@@ -529,6 +567,16 @@ class Worker:
         # the worker and silently apply to the next run(). Clamped: at 0 the
         # loop would await asyncio.wait(set()), which raises.
         concurrency = max(1, concurrency or self._concurrency)
+        # Loudly, because the alternative is a run() that returns at once having
+        # done nothing — which reads as a worker with an empty queue. Only a
+        # worker that has already run: a stop that lands before the first run()
+        # has started (background() exiting at once) is an ordinary stop.
+        if self._stop.is_set() and self._has_run:
+            raise RuntimeError(
+                "this Worker was stopped and cannot run again; create a new Worker"
+            )
+        self._has_run = True
+        self._loop = asyncio.get_running_loop()
         await self._store.connect()
         # The calls in flight — `concurrency` counts these, so the set's size is
         # the budget. How many tasks they carry is the batch sizes' business.
@@ -541,7 +589,15 @@ class Worker:
                 if free <= 0:
                     # Wait for a slot rather than polling for one. _run_call never
                     # raises, so waiting on it cannot surface an exception here.
-                    await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                    # A stop ends the wait too: with a grace period, leaving the
+                    # loop is what starts the clock the drain enforces.
+                    stopped = asyncio.ensure_future(self._stop.wait())
+                    try:
+                        await asyncio.wait(
+                            {*running, stopped}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                    finally:
+                        stopped.cancel()
                     continue
                 if self._planner.empty:
                     await self._idle(self._poll)
@@ -598,8 +654,61 @@ class Worker:
                         running.add(fut)
                         fut.add_done_callback(settled)
         finally:
-            if running:
-                await asyncio.gather(*running, return_exceptions=True)
+            # Whatever ends the loop, nothing this worker started may outlive
+            # run(): serve() closes the store as soon as it returns.
+            await self._drain(running)
+            self._loop = None
+
+    async def _drain(self, running: set[asyncio.Task]) -> None:
+        """Wait for the calls in flight. Without a grace period that is all; with
+        one, the calls still running when it ends are abandoned."""
+        pending = set(running)
+        while pending:
+            if self._grace_deadline is None:
+                timeout = None
+            else:
+                assert self._loop is not None
+                timeout = self._grace_deadline - self._loop.time()
+                if timeout <= 0:
+                    break
+            # A later stop() may bring the deadline forward while this waits.
+            self._grace_changed.clear()
+            changed = asyncio.ensure_future(self._grace_changed.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {*pending, changed}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                changed.cancel()
+            pending -= done
+        if pending:
+            await self._abandon(pending)
+
+    async def _abandon(self, calls: set[asyncio.Task]) -> None:
+        """Give back the tasks of calls whose handler outlasted the grace period.
+
+        Lease-lost first, so nothing the handler does from here on is recorded;
+        then the release; and only then the cancellation, so that a handler
+        cannot be interrupted while its task still reads as this worker's."""
+        ctxs = [ctx for call in calls for ctx in self._live.get(call, [])]
+        for ctx in ctxs:
+            ctx._mark_lease_lost()
+        await self._settle_each(ctxs, self._safe_release)
+        # A call that was already past its handler has had its chance to finish
+        # on its own while the releases were written; what is left is cancelled.
+        _, still = await asyncio.wait(calls, timeout=0)
+        for call in still:
+            call.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+
+    def _track(self, ctxs: list[TaskContext]) -> None:
+        """Record the contexts of the call running in the current asyncio task,
+        for as long as that task lives."""
+        call = asyncio.current_task()
+        if call is None:
+            return
+        self._live[call] = ctxs
+        call.add_done_callback(lambda done: self._live.pop(done, None))
 
     def _deliveries(
         self, claimed: list[Task]
@@ -635,6 +744,7 @@ class Worker:
             self._lease_ms,
             retry_backoff_ms=self._retry_backoff_ms,
             retry_backoff_max_ms=self._retry_backoff_max_ms,
+            stopping=self._stop.is_set,
         )
 
     async def _fail_no_handler(self, task: Task) -> None:
@@ -684,6 +794,7 @@ class Worker:
         return value simply is the result.
         """
         ctxs = [self._context(t) for t in tasks]
+        self._track(ctxs)
         batched = reg.batch is not None
         if batched:
             args: tuple[Any, ...] = (ctxs,)
@@ -869,6 +980,19 @@ class Worker:
         except asyncio.CancelledError:
             return
 
+    async def _safe_release(self, ctx: TaskContext) -> None:
+        """Give one abandoned task back to the queue. The context is marked
+        settled whatever the write did: the worker is finished with this task,
+        and nothing may settle it again behind a worker that has stopped. A
+        release that could not be written leaves the task to lease recovery,
+        which is what every task got before there was one."""
+        try:
+            await self._store.release(task_id=ctx.task_id, worker_id=self._worker_id)
+        except LostLease:
+            pass
+        finally:
+            ctx._mark_settled()
+
     async def _safe_fail(
         self, ctx: TaskContext, envelope: dict[str, Any], *, retryable: bool
     ) -> None:
@@ -930,7 +1054,7 @@ class Worker:
             # Stand down after the first signal, so a second Ctrl-C reaches
             # Python's default and interrupts a worker that will not drain.
             remove()
-            self._stop.set()
+            self.stop()
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:

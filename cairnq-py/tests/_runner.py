@@ -155,6 +155,8 @@ class Runner:
             return await s.succeed(task_id=a["id"], worker_id=a["worker_id"], result=a.get("result"))
         if op == "complete":
             return await s.complete(task_id=a["id"], worker_id=a["worker_id"], result=a.get("result"))
+        if op == "release":
+            return await s.release(task_id=a["id"], worker_id=a["worker_id"])
         if op == "fail":
             return await s.fail(
                 task_id=a["id"], worker_id=a["worker_id"], error=a["error"],

@@ -745,6 +745,16 @@ class TaskStore(ABC):
             },
         )
 
+    async def release(self, *, task_id: str, worker_id: str) -> Task:
+        """Give a running task back unfinished: `queued` again, claimable at
+        once, and with the attempt its claim counted handed back — or `canceled`,
+        if a cancel was requested while it ran. What a worker does with a handler
+        it has to abandon at shutdown, so that an interrupted attempt is not
+        charged as a failed one. Ownership-checked like every other settlement."""
+        return await self._owned_write(
+            "release", task_id, {"id": task_id, "worker_id": worker_id}
+        )
+
     def _transaction_with_session(
         self,
     ) -> AbstractAsyncContextManager[tuple[Fetch, Any]]:

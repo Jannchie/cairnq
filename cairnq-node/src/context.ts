@@ -10,6 +10,8 @@ import { pollWait } from "./wait.js";
 export interface TaskContextOptions {
   retryBackoffMs?: number;
   retryBackoffMaxMs?: number;
+  /** Whether the worker running this task has been asked to stop. */
+  stopping?: () => boolean;
 }
 
 /**
@@ -33,6 +35,7 @@ export class TaskContext {
   private isSettled = false;
   private readonly backoffMs: number;
   private readonly backoffMaxMs: number;
+  private readonly isStopping: () => boolean;
 
   constructor(
     private readonly store: TaskStore,
@@ -43,6 +46,7 @@ export class TaskContext {
   ) {
     this.backoffMs = opts.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS;
     this.backoffMaxMs = opts.retryBackoffMaxMs ?? DEFAULT_RETRY_BACKOFF_MAX_MS;
+    this.isStopping = opts.stopping ?? (() => false);
   }
 
   get taskId(): string {
@@ -95,6 +99,17 @@ export class TaskContext {
    */
   get lostLease(): boolean {
     return this.leaseLost;
+  }
+
+  /**
+   * True once the worker running this task has been asked to stop. The task
+   * is still this handler's: a long one should take it as the cue to finish up
+   * or reach a point it can resume from. A worker stopped with a grace period
+   * gives the task back to the queue when that runs out, at which point
+   * `lostLease` turns true and `signal` aborts.
+   */
+  get stopping(): boolean {
+    return this.isStopping();
   }
 
   /** Aborts when the lease is lost. Pass it to fetch / any AbortSignal-aware API. */

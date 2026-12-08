@@ -219,6 +219,11 @@ and a JSON protocol.
   handler; TypeScript aborts `ctx.signal` and cuts the context off from the
   store) and records a retryable `handler_timeout` failure, so backoff,
   `max_attempts` and cancel-wins apply as usual.
+- **Stopping without losing work.** `stop(grace_ms=…)` — or `stop_grace_ms` on
+  the worker, which is what `serve()` uses on SIGTERM — stops claiming, flags
+  `ctx.stopping` for handlers that want to wind down, and when the grace runs
+  out returns unfinished tasks to the queue without charging them an attempt.
+  A deploy no longer fails a `max_attempts=1` task that happened to be running.
 - **Blocking work is handled.** The heartbeat shares the worker's event loop, so
   a handler that occupies it stops renewing its own lease — the task is recovered
   and redelivered, never lost. Python dispatches **sync handlers to a thread**,

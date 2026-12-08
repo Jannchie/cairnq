@@ -189,6 +189,13 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   its concurrency slot forever (cancel can't help — cooperative checks need a live
   handler). At the ceiling the attempt is abandoned and recorded as a retryable
   `handler_timeout`, so backoff and `max_attempts` still apply.
+- **Give a worker a stop grace period.** By default `stop()` (and SIGTERM under
+  `serve()`) waits for running handlers forever; if the process is then killed,
+  each task waits out its lease and loses an attempt. Set `stopGraceMs` /
+  `stop_grace_ms` below the platform's kill timeout: handlers see
+  `ctx.stopping`, and what is still running when the grace ends is returned to
+  the queue with its attempt handed back. A stopped worker cannot be run again —
+  create a new one.
 - **Progress belongs to the attempt.** Anything returning a task to `queued` — a
   retryable failure, `retry`, a crash — clears `progress`/`message`. Terminal tasks
   keep them, so a failed task still shows how far it got.

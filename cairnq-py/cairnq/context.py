@@ -28,6 +28,7 @@ class TaskContext:
         *,
         retry_backoff_ms: int = DEFAULT_RETRY_BACKOFF_MS,
         retry_backoff_max_ms: int = DEFAULT_RETRY_BACKOFF_MAX_MS,
+        stopping: Callable[[], bool] | None = None,
     ):
         self._store = store
         self._task = task
@@ -35,6 +36,8 @@ class TaskContext:
         self._lease_ms = lease_ms
         self._retry_backoff_ms = retry_backoff_ms
         self._retry_backoff_max_ms = retry_backoff_max_ms
+        # Whether the worker running this task has been asked to stop.
+        self._is_stopping = stopping or (lambda: False)
         self._lease_lost = asyncio.Event()
         # Cancellation is monotonic: once the DB has told us a cancel was
         # requested it can't be taken back, so canceled() can answer from this
@@ -98,6 +101,16 @@ class TaskContext:
         should check this (or await `lease_lost`) and bail out instead of
         continuing to do side effects."""
         return self._lease_lost.is_set()
+
+    @property
+    def stopping(self) -> bool:
+        """True once the worker running this task has been asked to stop. The
+        task is still this handler's: a long one should take it as the cue to
+        finish up or reach a point it can resume from. A worker stopped with a
+        grace period gives the task back to the queue when that runs out, at
+        which point `lost_lease` turns true. A plain attribute read, so a sync
+        handler running in a thread can poll it."""
+        return self._is_stopping()
 
     @property
     def lease_lost(self) -> asyncio.Event:

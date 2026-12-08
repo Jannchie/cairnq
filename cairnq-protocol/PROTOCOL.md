@@ -97,6 +97,7 @@ running -> succeeded           (complete / succeed, no pending cancel)
 running -> failed              (fail, terminal)
 running -> queued              (fail retryable & attempt<max & no pending cancel;
                                 or lease recovery under the same condition)
+running -> queued              (release, no pending cancel; hands the attempt back)
 queued  -> canceled            (cancel)
 running -> (cancel_requested)  (cancel; cooperative — worker exits via ctx.canceled())
 running -> canceled            (complete / fail / lease recovery, when a cancel
@@ -198,6 +199,25 @@ A worker **leases** a task rather than popping it:
   optimization: after an abandoned attempt the same worker may re-claim the task
   under the same `worker_id`, and a leftover handler's write would otherwise
   pass the ownership check against the *new* attempt.
+- **A worker that is stopping gives back what it cannot finish.** `release`
+  (ownership-checked, like every settlement) returns a running task to
+  `queued`, claimable immediately, with `attempt` decremented: the attempt the
+  claim counted was interrupted, not failed, so it is not charged — which is
+  what keeps a deploy from failing a task submitted with `max_attempts = 1`.
+  `progress` / `message` are cleared as on any requeue and `error` is left as
+  the last attempt that actually ended wrote it. A task with a cancel requested
+  goes `canceled` instead, attempt unchanged: cancel wins on this path too.
+  On Postgres the requeue fires `cairnq_queued`.
+
+  SDKs use it from `stop` with a grace period (`graceMs` / `grace_ms`, or the
+  worker option `stopGraceMs` / `stop_grace_ms` that `serve`'s signal handling
+  uses). The worker stops claiming and handlers see `ctx.stopping`; one still
+  running when the grace ends is abandoned exactly as at the `max_run_ms`
+  ceiling below — flagged lease-lost, its outcome discarded — and each task it
+  had not settled itself is released. Without a grace period a stop waits for
+  its handlers without limit, as before. A release that cannot be written
+  falls back to what there was before it existed: the lease expires and
+  recovery redelivers the task, an attempt spent.
 - **A hung handler is bounded by an SDK-side ceiling, not by the protocol.** The
   heartbeat renews the lease for as long as the handler runs, so a handler that
   never returns would hold its task `running` forever. Each SDK offers a worker
@@ -285,6 +305,9 @@ Worker-side: `claim` (and its
 `claim_one_queue` / `claim_one_name` / `claim_one_queue_one_name`
 specializations), `heartbeat`, `heartbeat_batch`, `progress`, `complete`,
 `succeed`, `fail`.
+
+Also worker-side: `release`, which gives a running task back unfinished (see
+"Lease model").
 
 Connect-time, run by both SDKs before any of the above: `protocol_version` (the
 version guard) and `installations` (the schema guard — see "Schema" below).

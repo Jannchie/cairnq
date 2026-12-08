@@ -18,6 +18,9 @@ worker.task("image.generate", async (ctx, payload) => {
   return { url: await generate(payload.prompt) };
 });
 await worker.serve(); // runs until SIGINT/SIGTERM, then closes the store
+// Pass { stopGraceMs: 20_000 } to the worker to bound that shutdown: handlers see
+// ctx.stopping, and tasks still running after 20s go back to the queue with
+// their attempt handed back instead of waiting out a lease.
 
 // API side
 const tasks = CairnQ.sqlite("tasks.db");
