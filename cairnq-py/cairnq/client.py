@@ -285,9 +285,9 @@ class CairnQ:
         payload: dict[str, Any] | None = None,
         *,
         timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
+        cancel_on_timeout: bool = False,
         poll_ms: int = DEFAULT_POLL_MS,
         max_poll_ms: int = MAX_POLL_MS,
-        cancel_on_timeout: bool = False,
         **submit_kwargs: Any,
     ) -> Any:
         """submit + wait. Returns the result on success; raises TaskFailed /
