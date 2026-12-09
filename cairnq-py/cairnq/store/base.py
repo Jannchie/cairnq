@@ -222,6 +222,13 @@ class DoneWatch:
     def close(self) -> None:
         """Stop watching. Required: a watch may hold a registration until closed."""
 
+    @property
+    def live(self) -> bool:
+        """Whether a push channel is delivering this task's completion right
+        now. `wait` backs off further between reads while it is, so say True
+        only when a completion will cut `wait` short."""
+        return False
+
 
 class TaskStore(ABC):
     #: Set by use_backpressure; None means submit is ungated.

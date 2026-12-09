@@ -400,7 +400,13 @@ export class PostgresStore extends TaskStore {
     if (!set) this.waiters.set(key, (set = new Set()));
     const peers = set;
     peers.add(mark);
+    const listening = () => this.listenerReady();
     return {
+      // Asking also restarts a dropped listener, so a long wait that went back
+      // to the tighter schedule returns to this one when the push does.
+      get live() {
+        return listening();
+      },
       wait: async (timeoutMs) => {
         // Without a live listener nothing was pushed, and a mark left by the
         // listener going away is not a reason to skip the sleep.

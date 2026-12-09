@@ -92,6 +92,12 @@ class _PushedDoneWatch(DoneWatch):
     def close(self) -> None:
         self._pg._drop_done_watch(self)
 
+    @property
+    def live(self) -> bool:
+        # Asking also restarts a dropped listener, so a long wait that went back
+        # to the tighter schedule returns to this one when the push does.
+        return self._pg._listener_ready()
+
 
 class PostgresStore(TaskStore):
     def __init__(
@@ -460,6 +466,13 @@ class PostgresStore(TaskStore):
     def _on_listener_lost(self) -> None:
         # A dropped listener degrades to polling; the next wake call reconnects.
         self._listener = None
+        # Whatever finishes while nothing is listening notifies nobody. A watch
+        # may find the listener reconnected by its next wait and trust it with a
+        # long nap, so each one is marked: that wait returns at once and the
+        # task is read again.
+        for watches in self._done_watches.values():
+            for watch in watches:
+                watch.fired = True
         self._release_waiters()
 
     def _release_waiters(self) -> None:
