@@ -10,6 +10,7 @@ import {
 } from "./errors.js";
 import { newId } from "./ids.js";
 import { type Task } from "./models.js";
+import { startPresence } from "./presence.js";
 import { SQLiteStore } from "./store/sqlite.js";
 import { PostgresStore } from "./store/postgres.js";
 import type { PgExecutor } from "./store/pg-executor.js";
@@ -91,6 +92,15 @@ export interface WorkerOptions {
   concurrency?: number;
   leaseMs?: number;
   pollIntervalMs?: number;
+  /**
+   * How often the worker reports itself as running, with the queues it claims
+   * from and the names it handles — what `CairnQ.listWorkers` / `hasWorker`
+   * read, and what lets a timed-out wait say whether anyone was there to run
+   * the task. Default 15_000; a report stands for three intervals, so that is
+   * also how long a worker that died keeps being listed. 0 turns reporting off:
+   * the worker runs tasks all the same and is simply not listed.
+   */
+  presenceIntervalMs?: number;
   /** Base delay before re-running a failed attempt; doubles per attempt. 0 disables. */
   retryBackoffMs?: number;
   /** Ceiling for the doubling. */
@@ -124,8 +134,12 @@ export interface WorkerOptions {
    * that failed while finalizing a task. Without it these are silent: the run
    * loop carries on either way, so this is the only place an operator learns a
    * worker is limping. Must not throw.
+   *
+   * Phase `presence` is a report of this worker's presence that could not be
+   * written (see `presenceIntervalMs`): the next one retries, and no task
+   * depends on it.
    */
-  onError?: (err: unknown, info: { phase: ErrorPhase; taskId?: string }) => void;
+  onError?: (err: unknown, info: { phase: ErrorPhase | "presence"; taskId?: string }) => void;
 }
 
 /** Wait after a failed claim, so a broken database is not polled in a tight loop. */
@@ -303,6 +317,10 @@ export class Worker {
     if (opts.maxRunMs != null && opts.maxRunMs <= 0) {
       throw new Error(`maxRunMs must be > 0, got ${opts.maxRunMs}`);
     }
+    const presenceMs = opts.presenceIntervalMs ?? 0;
+    if (!Number.isFinite(presenceMs) || presenceMs < 0) {
+      throw new Error(`presenceIntervalMs must be >= 0, got ${opts.presenceIntervalMs}`);
+    }
     for (const [resource, capacity] of Object.entries(opts.resources ?? {})) {
       if (!Number.isInteger(capacity) || capacity < 1) {
         throw new Error(
@@ -442,7 +460,7 @@ export class Worker {
     if (this.ownsStore) await this.close();
   }
 
-  private report(err: unknown, info: { phase: ErrorPhase; taskId?: string }): void {
+  private report(err: unknown, info: { phase: ErrorPhase | "presence"; taskId?: string }): void {
     try {
       this.opts.onError?.(err, info);
     } catch {
@@ -456,12 +474,22 @@ export class Worker {
     const concurrency = Math.max(1, opts.concurrency ?? this.opts.concurrency ?? 1);
     const leaseMs = this.opts.leaseMs ?? 30_000;
     await this.store.connect();
+    // Reported before the first claim, so a worker that is claiming is listed.
+    const presence = await startPresence(
+      this.store,
+      this.opts.presenceIntervalMs,
+      () => ({ workerId: this.ownId, queues: this.queues, names: [...this.handlers.keys()] }),
+      (err) => this.report(err, { phase: "presence" }),
+    );
     // The calls in flight — `concurrency` counts these, so the set's size is the
     // budget. How many tasks they carry is the batch sizes' business.
     const running = new Set<Promise<void>>();
     try {
       await this.loop(concurrency, leaseMs, running);
     } finally {
+      // Out of the loop means out of the claiming business: the worker stops
+      // being listed now, not once the calls it already has are done.
+      await presence?.stop();
       // Whatever ends the loop — stop(), or something unexpected out of the body
       // — nothing this worker started may outlive run(). serve() closes the store
       // as soon as run() settles, and a handler still holding the connection

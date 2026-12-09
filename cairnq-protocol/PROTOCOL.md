@@ -345,6 +345,10 @@ Connect-time, run by both SDKs before any of the above: `protocol_version` (the
 version guard) and `installations` (the schema guard — see "Schema" below).
 Neither is a state transition; both are reads the SDK makes on the way up.
 
+Beside the task table: `worker_beat`, `worker_gone` and `list_workers`, which
+keep and read `cairnq_workers` — see "Worker presence" below. None of them
+touches a task.
+
 `stats` is the one aggregate read: task counts grouped by queue and status
 (`stats.sql`). SDKs zero-fill the statuses a queue has no rows in; a queue with
 no rows at all does not appear. Terminal tasks keep counting until `purge`
@@ -470,6 +474,11 @@ and its message says what state the task was stuck in (never claimed / queued /
 still running) — diagnostic text each SDK composes for itself, not part of the
 contract.
 
+For a task that timed out still `queued`, the SDK also reads who was there to run
+it and puts the count on the error as `served_by` / `servedBy` (see "Worker
+presence"): 0 is "no running worker reports a handler for this name on this
+queue", anything else is "they are busy, or the task is behind a backlog".
+
 ## Batch delivery
 
 A task name may be registered for **batch delivery** (`batch=N` / `{ batch: N }`),
@@ -541,6 +550,82 @@ record. Consequences worth stating:
 - A batch is **never padded**: a chunk goes to the handler at whatever size the
   claim produced. Waiting to fill one would trade latency for a batch size the
   backlog will supply on its own when it is large enough to matter.
+
+## Worker presence
+
+A task nobody claims is `queued` and stays so, whether no worker handles its name
+or every worker that does is busy. The task table cannot tell the two apart: a
+worker leaves no trace in it until it claims something. So each worker reports
+itself in a table of its own, `cairnq_workers` (migration `0013`), one row per
+running worker:
+
+| Column | |
+|---|---|
+| `worker_id` | the id the worker claims under — what `locked_by` holds |
+| `queues` | the queues it claims from |
+| `names` | the task names it has handlers for |
+| `started_at_ms` | its first report |
+| `heartbeat_at_ms` | its latest report |
+| `alive_until_ms` | until when that report stands |
+
+Three statements, none of which reads or writes a task:
+
+- **`worker_beat`** upserts the row: `queues`, `names` and `heartbeat_at_ms` are
+  replaced, `alive_until_ms` becomes now + `ttl_ms`, and `started_at_ms` is set
+  only by the first report.
+- **`worker_gone`** deletes the row of `worker_id` when one is given, and in
+  every case the rows whose `alive_until_ms` has passed. It returns the ids it
+  removed.
+- **`list_workers`** returns the rows whose `alive_until_ms` is still ahead,
+  oldest first. A lapsed row is not listed whether or not anything has removed
+  it yet, so the answer does not depend on when a sweep last ran.
+
+The clock is the lease clock: the database's on Postgres, the SDK's on SQLite.
+
+What a worker does with them is the same in both SDKs:
+
+- It reports **before its first claim**, then every `presence_interval_ms` /
+  `presenceIntervalMs` (default 15 000), each report standing for three
+  intervals — a worker has to miss two in a row before it reads as gone while it
+  is running. Each report is followed by a `worker_gone` with no id, which is
+  what removes the rows of workers that died: they have no owner left to do it.
+- When it stops it calls `worker_gone` with its own id as soon as it has left
+  the claim loop, so a worker that stopped cleanly is delisted at once, while
+  one that was killed stays listed until its last report lapses (45 s at the
+  default).
+- The report runs on its own timer, **not in the claim path**. An idle SQLite
+  worker polls without taking the write lock at all (`claimable_probe`), and a
+  report per poll would give that back; on the timer it costs two single-row
+  writes per interval per worker.
+- A report that fails is handed to `on_error` / `onError` with phase `presence`
+  and retried by the next one. No task depends on it.
+- An interval of 0 turns reporting off. The worker runs tasks all the same and
+  is not listed.
+
+**Presence is advisory.** Nothing in `claim`, lease recovery or any state
+transition reads `cairnq_workers`; a row that is wrong or missing costs a
+diagnostic, never a task. A dead worker's tasks come back through their leases
+exactly as before.
+
+The readers are `list_workers`, `has_worker(name, queue?)` — whether a listed
+worker has `name` among its names, and `queue` among its queues when one is
+given — and the timeout path of `wait` described under "Operations": one
+`list_workers` read, only when a wait has timed out on a task still `queued`. A
+read that fails leaves `served_by` null and the `TaskTimeout` otherwise as it
+was.
+
+What the answer does not cover:
+
+- A worker on an SDK older than migration `0013`, or one with reporting turned
+  off, claims and runs tasks without ever being listed. "No worker reports this
+  name" is therefore strong evidence, not proof.
+- A worker that died is listed until its last report lapses.
+- `names` is what the worker had registered at its latest report, so a handler
+  registered afterwards shows up one interval later.
+
+The table is bounded by the number of workers and is outside `purge` and
+retention. If no worker ever runs again, the rows left behind stay in the table
+and are never listed.
 
 ## Push wakeups (Postgres only)
 
@@ -755,7 +840,7 @@ contract that an existing SDK could get wrong.
 
 Ordinals are **one sequence shared by both dialects**, so a dialect may have no
 file at an ordinal — `0003` is the Postgres-only LISTEN/NOTIFY trigger, and SQLite
-goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012. A migration that closes an ordinal sets
+goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012, 0013. A migration that closes an ordinal sets
 `schema_version` to it in *every* dialect it ships in, so the two never report
 different numbers for the same schema. (`0003` predates this rule and sets nothing, which is why both dialects
 read 2 until 0004 takes them to 4.)

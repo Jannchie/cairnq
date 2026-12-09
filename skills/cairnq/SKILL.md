@@ -248,6 +248,16 @@ never by re-submitting under the key and hoping the conflict strategy hands the
 finished task back. `waitByKey` re-resolves the key on each poll, so it follows a
 `replace` onto the new task.
 
+A timeout on a task still `queued` says whether anyone was there to run it:
+`err.servedBy` / `err.served_by` is the number of running workers that report a
+handler for that name on that queue. 0 means start a worker (or fix its queue,
+its handler name, or the database it points at); anything else means the workers
+are busy. Ask ahead of time with `hasWorker(name, {queue})` /
+`has_worker(name, queue=...)`, or list them with `listWorkers()`. Workers report
+every `presenceIntervalMs` (15 s; 0 turns it off), so one that was killed stays
+listed for up to 45 s, and one on an older SDK is never listed — treat the
+answer as a diagnostic, not as a guard to branch on before submitting.
+
 ## Typed tasks (optional, worth it as task types grow)
 
 Define a name **once** and share the symbol on both ends — no `"summarize"` vs

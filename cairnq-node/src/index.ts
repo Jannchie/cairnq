@@ -37,3 +37,4 @@ export {
   StoreClosed,
 } from "./errors.js";
 export type { FailReason } from "./errors.js";
+export type { WorkerInfo } from "./presence.js";

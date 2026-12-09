@@ -6,6 +6,7 @@ import type { TaskStore } from "./store/base.js";
 import type { PgSession } from "./store/pg-executor.js";
 import { type TaskDef, taskName } from "./task.js";
 import { pollWait } from "./wait.js";
+import { explainTimeout } from "./presence.js";
 
 export interface TaskContextOptions {
   retryBackoffMs?: number;
@@ -306,6 +307,6 @@ export class TaskContext {
     return pollWait(this.store, taskId, {
       timeoutMs: opts.timeoutMs ?? 30_000,
       pollMs: opts.pollMs,
-    });
+    }).catch((err) => explainTimeout(this.store, err));
   }
 }

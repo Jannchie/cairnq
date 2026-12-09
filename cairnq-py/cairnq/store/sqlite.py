@@ -473,6 +473,8 @@ class SQLiteStore(TaskStore):
                 bound[name] = None if expires_in is None else now + expires_in
             elif name == "before_ms":
                 bound[name] = now - params["older_than_ms"]
+            elif name == "alive_until_ms":
+                bound[name] = now + params["ttl_ms"]
             elif name in ("queues", "ids"):
                 # json_each needs a JSON array. Postgres binds the list itself as
                 # text[], so only this dialect encodes.

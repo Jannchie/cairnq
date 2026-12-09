@@ -16,6 +16,7 @@ from ._backoff import (
     retry_delay_ms,
 )
 from ._ids import new_id
+from ._presence import DEFAULT_PRESENCE_INTERVAL_MS, start_presence
 from .backpressure import DEFAULT_MAX_WAIT_MS, QueueDepthLimit
 from .context import TaskContext
 from .errors import (
@@ -303,6 +304,13 @@ class Worker:
         concurrency: int = 1,
         lease_ms: int = 30_000,
         poll_interval_ms: int = 500,
+        # How often the worker reports itself as running, with the queues it
+        # claims from and the names it handles — what CairnQ.list_workers /
+        # has_worker read, and what lets a timed-out wait say whether anyone was
+        # there to run the task. A report stands for three intervals, so that is
+        # also how long a worker that died keeps being listed. 0 turns reporting
+        # off: the worker runs tasks all the same and is simply not listed.
+        presence_interval_ms: int = DEFAULT_PRESENCE_INTERVAL_MS,
         retry_backoff_ms: int = DEFAULT_RETRY_BACKOFF_MS,
         retry_backoff_max_ms: int = DEFAULT_RETRY_BACKOFF_MAX_MS,
         max_run_ms: int | None = None,
@@ -331,6 +339,9 @@ class Worker:
         # lease/3 gives two beats of slack; the floor only matters for sub-150ms leases.
         self._hb_interval = max(50, lease_ms // 3)
         self._poll = poll_interval_ms
+        if presence_interval_ms < 0:
+            raise ValueError(f"presence_interval_ms must be >= 0, got {presence_interval_ms}")
+        self._presence_interval_ms = presence_interval_ms
         self._retry_backoff_ms = retry_backoff_ms
         self._retry_backoff_max_ms = retry_backoff_max_ms
         # Wall-clock ceiling for one attempt. The heartbeat renews the lease for
@@ -530,6 +541,19 @@ class Worker:
         # loop would await asyncio.wait(set()), which raises.
         concurrency = max(1, concurrency or self._concurrency)
         await self._store.connect()
+        # Reported before the first claim, so a worker that is claiming is listed.
+        # A failed report goes to on_error as phase "presence": the next one
+        # retries, and no task depends on it.
+        presence = await start_presence(
+            self._store,
+            self._presence_interval_ms,
+            lambda: {
+                "worker_id": self._worker_id,
+                "queues": self._queues,
+                "names": list(self._handlers),
+            },
+            lambda exc: self._report(exc, phase="presence"),
+        )
         # The calls in flight — `concurrency` counts these, so the set's size is
         # the budget. How many tasks they carry is the batch sizes' business.
         running: set[asyncio.Task] = set()
@@ -597,6 +621,10 @@ class Worker:
                         fut = asyncio.create_task(coro)
                         running.add(fut)
                         fut.add_done_callback(settled)
+            # Out of the loop means out of the claiming business: the worker
+            # stops being listed now, not once the calls it already has are done.
+            if presence is not None:
+                await presence.stop()
         finally:
             if running:
                 await asyncio.gather(*running, return_exceptions=True)

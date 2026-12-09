@@ -186,6 +186,19 @@ export class Runner {
         return c.stats(a.queue);
       case "queue_depth":
         return c.queueDepth(a.queue, a.max_depth);
+      case "worker_beat":
+        return s.workerBeat({
+          workerId: a.worker_id,
+          queues: a.queues,
+          names: a.names,
+          ttlMs: a.ttl_ms,
+        });
+      case "worker_gone":
+        return s.workerGone(a.worker_id);
+      case "list_workers":
+        return c.listWorkers();
+      case "has_worker":
+        return c.hasWorker(a.name, { queue: a.queue });
       case "sleep":
         await sleep(a.ms);
         return null;

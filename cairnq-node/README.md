@@ -97,6 +97,12 @@ const worker = Worker.sqlite("tasks.db", {
 // retention is the same option in its wider forms: a per-status map, or a list
 // of RetentionRule filtering by anything purge() can (queue, status, name).
 const tasks = CairnQ.sqlite("tasks.db", { retention: 7 * 24 * 3600_000 });
+
+// Workers report the queues and names they serve (every presenceIntervalMs,
+// 15s by default; 0 turns it off), so "is anyone there to run this?" has an
+// answer. A wait that times out on a queued task carries it as err.servedBy.
+await tasks.hasWorker("long.job", { queue: "default" });
+await tasks.listWorkers();
 ```
 
 A handler that does real side effects should bail out when it loses its lease —

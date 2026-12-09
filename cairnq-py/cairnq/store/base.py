@@ -26,6 +26,7 @@ if TYPE_CHECKING:  # import cycle: retention builds on the store it sweeps
     from ..retention import RetentionSweeper
 
 from .._ids import new_id
+from .._presence import WorkerInfo
 from ..backpressure import DEFAULT_MAX_WAIT_MS, QueueDepthGate, QueueDepthLimit
 from ..errors import (
     AlreadyExists,
@@ -609,6 +610,36 @@ class TaskStore(ABC):
             per = out.setdefault(row["queue"], dict.fromkeys(STATUSES, 0))
             per[row["status"]] = int(row["count"])
         return out
+
+    async def list_workers(self) -> list[WorkerInfo]:
+        """The workers running right now, as each last reported itself: the
+        queues it claims from and the task names it has handlers for. Oldest
+        first.
+
+        A worker is listed from its first report — made before its first claim —
+        until it stops, or for a few report intervals after it dies. One on an
+        SDK from before workers reported, or with reporting turned off, is never
+        listed though it runs tasks all the same: an empty answer means nobody
+        *reports*."""
+        return [WorkerInfo.from_row(row) for row in await self._fetch("list_workers", {})]
+
+    async def worker_beat(
+        self, *, worker_id: str, queues: list[str], names: list[str], ttl_ms: int
+    ) -> WorkerInfo:
+        """Report a worker as alive for the next `ttl_ms`, with what it serves.
+        The worker's own beat calls this; see `Presence`."""
+        rows = await self._fetch(
+            "worker_beat",
+            {"worker_id": worker_id, "queues": queues, "names": names, "ttl_ms": ttl_ms},
+        )
+        return WorkerInfo.from_row(rows[0])
+
+    async def worker_gone(self, worker_id: str | None = None) -> list[str]:
+        """Remove every worker whose last report has lapsed — and `worker_id`
+        as well, when given: a worker that is stopping, which should not linger
+        until its last report runs out. Returns the ids removed."""
+        rows = await self._fetch("worker_gone", {"worker_id": worker_id})
+        return [row["worker_id"] for row in rows]
 
     # ------------------------------------------------------------- worker side
     async def claim(
