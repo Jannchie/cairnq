@@ -20,10 +20,27 @@
 import { beforeEach, expect, it } from "vitest";
 
 import { type CairnQ } from "../src/index.js";
+import { specialize } from "../src/store/base.js";
 import { describeBackends } from "./backends.js";
 import { sleep } from "./helpers.js";
 
 let client: CairnQ;
+
+it("rewrites a supplied cursor to a plain range, and leaves an absent one alone", () => {
+  // The optional form cannot seek: planned before the cursor has a value, it
+  // is a per-row check on a scan from the top. Supplied, it must become the
+  // range the scan starts from.
+  const sql =
+    "select * from t where (:name is null or name = :name)" +
+    " and (:before_id::text is null or id < :before_id) order by id desc";
+  expect(specialize(sql, { name: null, before_id: null })).toBe(sql);
+  expect(specialize(sql, { name: null, before_id: "x" })).toBe(
+    "select * from t where (:name is null or name = :name) and id < :before_id order by id desc",
+  );
+  expect(specialize(sql, { name: "n", before_id: "x" })).toBe(
+    "select * from t where name = :name and id < :before_id order by id desc",
+  );
+});
 
 /** Submit `count` tasks and return their ids, newest first. */
 async function submitMany(count: number, name: (i: number) => string = () => "job") {
