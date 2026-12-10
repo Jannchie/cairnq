@@ -502,6 +502,13 @@ export class PostgresStore extends TaskStore {
       }
       this.listener = stop;
       this.listenerBackoffMs = LISTENER_RETRY_MS;
+      // A task that finished while the subscription was still coming up
+      // notified nobody. A watch opened in that time would otherwise sleep
+      // its first whole interval on a push that has already gone by, so each
+      // is marked: its next wait returns at once and the status is read again.
+      for (const [key, set] of this.waiters) {
+        if (key.startsWith("done:")) for (const w of [...set]) w();
+      }
       await this.provePush(executor);
     } catch {
       // Anything unexpected (e.g. `pg` failed to load): off for good rather

@@ -143,8 +143,11 @@ suite("postgres live", () => {
   // waiting. A task that finishes during that round trip has sent its one
   // notification before the loop gets round to listening, and the loop used to
   // sleep a whole interval on a task that was already done. The stub finishes
-  // the task inside the first probe and hands back the stale answer, which is
-  // that race with the timing pinned.
+  // the task inside a probe and hands back the stale answer, which is that
+  // race with the timing pinned. By id that is the first probe. By key it is
+  // the second: the first only tells the wait which task to watch, and is
+  // repeated in any case, so a completion inside it would prove nothing about
+  // the watch.
   for (const mode of ["id", "key"] as const) {
     it(`keeps a completion that lands while wait is reading the status (by ${mode})`, async () => {
       const store = client.store;
@@ -155,11 +158,10 @@ suite("postgres live", () => {
 
       const probe = mode === "id" ? "getStatus" : "getStatusByKey";
       const realProbe = store[probe].bind(store);
-      let finished = false;
+      let probes = 0;
       store[probe] = async (subject: string) => {
         const ref = await realProbe(subject);
-        if (!finished) {
-          finished = true;
+        if (++probes === (mode === "id" ? 1 : 2)) {
           await store.complete({ taskId: t.id, workerId: "w1", result: { ok: true } });
           await sleep(200); // the notification arrives; nobody is waiting on it
         }

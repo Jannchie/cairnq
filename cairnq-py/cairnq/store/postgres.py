@@ -460,6 +460,14 @@ class PostgresStore(TaskStore):
                 return
             self._listener = stop
             self._listener_backoff_ms = LISTENER_RETRY_MS
+            # A task that finished while the subscription was still coming
+            # up notified nobody. A watch opened in that time would otherwise
+            # sleep its first whole interval on a push that has already gone
+            # by, so each is marked: its next wait returns at once and the
+            # status is read again.
+            for watches in self._done_watches.values():
+                for watch in watches:
+                    watch.fired = True
             await self._prove_push(executor)
         finally:
             self._listener_connecting = None
