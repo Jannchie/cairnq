@@ -389,6 +389,37 @@ async def test_a_handlers_own_cancelled_error_fails_the_task_retryably(
     assert (await client.get(later.id)).status == "succeeded"
 
 
+async def test_a_cancelled_worker_returns_only_after_its_handler_has_unwound(client, db_path):
+    # Whoever cancels a worker closes its store next. A handler's cleanup
+    # still running at that point writes through a closed connection, so
+    # run() must not return before the handler it cancelled has ended.
+    worker = Worker.sqlite(db_path, poll_interval_ms=20, lease_ms=60_000)
+    started = asyncio.Event()
+    unwound = False
+
+    @worker.task("job")
+    async def job(ctx):
+        nonlocal unwound
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.1)  # cleanup that takes a moment
+            unwound = True
+
+    await client.submit("job", {})
+    run = asyncio.ensure_future(worker.run())
+    await asyncio.wait_for(started.wait(), 5)
+    # Once ends the loop and waits for the handler; twice reaches the handler.
+    run.cancel()
+    await asyncio.sleep(0.05)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert unwound is True
+    await worker.close()
+
+
 async def test_a_batch_handlers_cancelled_error_fails_every_task_it_left(client, db_path):
     worker = Worker.sqlite(db_path, poll_interval_ms=20, lease_ms=60_000)
 

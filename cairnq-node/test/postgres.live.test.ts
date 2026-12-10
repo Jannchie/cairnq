@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import pg from "pg";
 
 import { CairnQ, LostLease, PostgresStore, SchemaMismatch, Worker } from "../src/index.js";
+import { createPoolExecutor } from "../src/store/pg-pool.js";
 import { allTerminal, sleep, waitFor } from "./helpers.js";
 
 // Live Postgres smoke. Skipped unless CAIRNQ_TEST_PG_DSN is set — CI provides a
@@ -192,6 +193,32 @@ suite("postgres live", () => {
     expect(result).toEqual({ pong: true });
     expect(errors.some((e) => e.phase === "connection")).toBe(true);
   }, 30_000);
+
+  it("survives a connection lost between two statements of a transaction", async () => {
+    // A client that is checked out has no `error` listener from the pool.
+    // Losing it while the transaction is between statements used to be an
+    // unhandled `error` event — a crash — instead of a failed transaction.
+    const dsn = new URL(LIVE_DSN);
+    dsn.searchParams.set("application_name", "cairnq_tx_loss");
+    const executor = await createPoolExecutor(dsn.toString());
+    try {
+      await expect(
+        executor.tx(async (s) => {
+          await s.query("select 1", []);
+          await admin.query(
+            "select pg_terminate_backend(pid) from pg_stat_activity " +
+              "where datname = current_database() and application_name = 'cairnq_tx_loss'",
+          );
+          await sleep(300); // the loss arrives while nothing is in flight
+          return s.query("select 1", []);
+        }),
+      ).rejects.toThrow();
+      // The pool replaces what it lost.
+      expect(await executor.query("select 1 as one", [])).toEqual([{ one: 1 }]);
+    } finally {
+      await executor.close();
+    }
+  }, 15_000);
 
   it("runs a worker end-to-end over postgres", async () => {
     const worker = Worker.postgres(LIVE_DSN, { queues: ["default"], pollIntervalMs: 50 });

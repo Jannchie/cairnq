@@ -164,6 +164,14 @@ export async function createPoolExecutor(
 
     async tx<T>(fn: (s: PgSession) => Promise<T>): Promise<T> {
       const client = await pool.connect();
+      // The pool's `error` listener covers idle connections only: it is
+      // taken off a client for as long as the client is checked out. One
+      // lost between two statements of this transaction then emits `error`
+      // with nobody listening, which is thrown and takes the process down.
+      // Nothing to do with it here — the statement that follows rejects
+      // with the cause, and that is what the caller sees.
+      const onLost = (): void => {};
+      client.on("error", onLost);
       try {
         await client.query("begin");
         const out = await fn(session(client));
@@ -173,6 +181,7 @@ export async function createPoolExecutor(
         await rollbackQuietly(client);
         throw e;
       } finally {
+        client.removeListener("error", onLost);
         client.release();
       }
     },

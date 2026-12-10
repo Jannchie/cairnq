@@ -598,7 +598,11 @@ worker is limping: the run loop reports and carries on either way. The hook is
 called with the error and `{phase, task_id?}`; an SDK that can check the hook's
 arity up front should refuse one it could not call (Python does, at
 construction), because a hook that fails on every call reports nothing and
-looks the same as a healthy worker.
+looks the same as a healthy worker. `phase` is `claim` or `execute` in both
+SDKs. The Node SDK adds `connection`, for a pooled Postgres connection lost
+while idle: its driver raises that as an event with no statement to carry it,
+where the Python driver drops the connection silently and has nothing to
+report.
 
 ## Concurrency, limits & security
 

@@ -898,13 +898,23 @@ class Worker:
             done, _ = await asyncio.wait({runner}, timeout=timeout)
         except asyncio.CancelledError:
             # This call is being torn down from outside (the loop is closing).
-            # Pass it on to the handler, as an inline await would have.
+            # Pass it on to the handler, as an inline await would have — and,
+            # as an inline await would have, do not return before the handler
+            # has unwound: whoever cancelled the worker closes the store next,
+            # and the handler's own cleanup may still be writing through it.
+            # Bounded like the attempt itself, and a second cancellation ends
+            # the wait at once.
             runner.cancel()
             runner.add_done_callback(_consume_result)
+            await asyncio.wait({runner}, timeout=timeout)
             raise
         if done:
             if runner.cancelled():
-                raise _HandlerCancelled
+                try:
+                    runner.result()
+                except asyncio.CancelledError as cancelled:
+                    # Chained, so the traceback says where it was raised.
+                    raise _HandlerCancelled from cancelled
             return runner.result()  # or re-raises what the handler raised
         for ctx in ctxs:
             ctx._mark_lease_lost()
