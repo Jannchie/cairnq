@@ -55,12 +55,17 @@ describeBackends("typed tasks", (backend) => {
     worker.task("settled", async (ctx) => {
       await ctx.fail("bad input", { retryable: false });
     });
+    worker.task("partial", async (ctx) => {
+      // An envelope with fields left out is still recorded whole.
+      await ctx.fail({ code: "no_source" }, { retryable: false });
+    });
 
     const tasks = await worker.background(async () => {
       const submitted = [
         await client.submit("thrown", {}, { maxAttempts: 1 }),
         await client.submit("refused", {}),
         await client.submit("settled", {}),
+        await client.submit("partial", {}),
       ];
       return Promise.all(submitted.map((t) => client.wait(t, { timeoutMs: 5_000, pollMs: 20 })));
     });

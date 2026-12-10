@@ -68,11 +68,17 @@ async def test_a_failed_task_has_an_error_envelope_of_exactly_the_declared_field
     async def settled(ctx):
         await ctx.fail("bad input", retryable=False)
 
+    @worker.task("partial")
+    async def partial(ctx):
+        # An envelope with fields left out is still recorded whole.
+        await ctx.fail({"code": "no_source"}, retryable=False)
+
     async with worker.background():
         submitted = [
             await client.submit("thrown", {}, max_attempts=1),
             await client.submit("refused", {}),
             await client.submit("settled", {}),
+            await client.submit("partial", {}),
         ]
         tasks = await asyncio.gather(
             *(client.wait(t, timeout_ms=5_000, poll_ms=20) for t in submitted)
