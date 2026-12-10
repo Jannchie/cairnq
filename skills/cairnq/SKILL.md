@@ -129,7 +129,8 @@ claimable by another worker — it never sits on a lease waiting its turn.
 batched names: the worker claims the highest-priority due task it could run,
 whichever name carries it; names at one priority take turns. It decides what is
 claimed next and never interrupts a running call — at capacity 1 a
-high-priority task still waits out the call in flight.
+high-priority task still waits out the call in flight. A batch fills from its
+own name, so a high-priority task brings that name's next tasks along.
 
 **Per worker process, not per cluster.** Two replicas each declaring `{"gpu": 1}`
 run two calls against that GPU. For one GPU, run one worker process.

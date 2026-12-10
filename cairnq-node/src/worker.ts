@@ -216,6 +216,13 @@ class ClaimPlanner {
    * single source there is no order to decide — and a source it reports nothing
    * due for is skipped rather than drawn empty.
    *
+   * While sources compete, a draw is **one call**, and the head of the source
+   * that drew is read again before the next: a draw that took everything it
+   * had room for would carry the tasks behind its head along with it, and a
+   * `query` at 10 followed by a backlog at 0 would take both GPU units from an
+   * `ingest` at 5. The last source left with anything due has nobody to be
+   * compared with and takes the rest of the budget in one draw.
+   *
    * Among sources at the same priority, least-recently-served goes first — in a
    * fixed order the first source would take every free slot and the rest would
    * starve behind its backlog. A source moves to the back only when a draw actually gave it rows:
@@ -242,42 +249,68 @@ class ClaimPlanner {
     heads: (names: string[]) => Promise<Map<string, number>>,
     split: (rows: Task[]) => [Registration | undefined, Task[]][],
   ): Promise<Draw[]> {
-    let order = this.sources;
     const none = new Map<string, number>();
-    const open = order.filter((src) => this.headroom(src, none) !== 0);
-    if (open.length > 1) {
-      const head = await heads(open.flatMap((src) => src.names));
-      const top = (src: ClaimSource): number =>
-        Math.max(...src.names.map((name) => head.get(name) ?? -Infinity));
-      // The sort is stable, so sources at one priority keep the order they
-      // came in — least recently served first.
-      order = open.filter((src) => top(src) > -Infinity).sort((a, b) => top(b) - top(a));
-    }
-    const drawn: Draw[] = [];
+    const open = this.sources.filter((src) => this.headroom(src, none) !== 0);
+    // Keyed by source, in the order each was first served.
+    const drawn = new Map<ClaimSource, Draw["calls"]>();
     let left = free;
     // Resource units this poll has already drawn. `inFlight` only moves when a
     // call is dispatched, which happens after this whole plan returns — so
     // without a local tally two sources sharing a resource would each see its
     // full ceiling and together overshoot it.
     const taken = new Map<string, number>();
-    for (const src of order) {
-      if (left <= 0) break;
-      const quota = Math.min(this.headroom(src, taken) ?? left, left);
-      if (quota <= 0) continue;
+    const quotaOf = (src: ClaimSource): number =>
+      Math.min(this.headroom(src, taken) ?? left, left);
+    const draw = async (src: ClaimSource, quota: number): Promise<boolean> => {
       const rows = await claim(src.names, src.batch * quota);
-      if (!rows.length) continue;
+      if (!rows.length) return false;
       const calls = split(rows);
-      drawn.push({ src, calls });
+      drawn.set(src, [...(drawn.get(src) ?? []), ...calls]);
       left -= calls.length;
       if (src.resource != null) {
         taken.set(src.resource, (taken.get(src.resource) ?? 0) + calls.length);
       }
+      return true;
+    };
+    if (open.length === 1) {
+      await draw(open[0], quotaOf(open[0]));
+    } else if (open.length > 1) {
+      // The priority of each source's first due row; absent when it has none.
+      const top = new Map<ClaimSource, number>();
+      const read = async (sources: ClaimSource[]): Promise<void> => {
+        const head = await heads(sources.flatMap((src) => src.names));
+        for (const src of sources) {
+          const best = Math.max(...src.names.map((name) => head.get(name) ?? -Infinity));
+          if (best > -Infinity) top.set(src, best);
+          else top.delete(src);
+        }
+      };
+      await read(open);
+      // Least recently served first, and kept that way: a source that draws
+      // goes to the back, so sources at one priority take turns here too.
+      let line = open.filter((src) => top.has(src));
+      while (left > 0) {
+        let next: ClaimSource | undefined;
+        for (const src of line) {
+          if (quotaOf(src) <= 0) continue;
+          if (next === undefined || top.get(src)! > top.get(next)!) next = src;
+        }
+        if (next === undefined) break;
+        const src = next;
+        line = line.filter((other) => other !== src);
+        const contested = line.some((other) => quotaOf(other) > 0);
+        // Nothing came back: another worker took its rows since the read.
+        if (!(await draw(src, contested ? 1 : quotaOf(src)))) continue;
+        if (left <= 0 || !contested) continue;
+        await read([src]);
+        if (top.has(src)) line.push(src);
+      }
     }
-    if (drawn.length) {
-      const served = new Set(drawn.map((d) => d.src));
+    if (drawn.size) {
+      const served = new Set(drawn.keys());
       this.sources = [...this.sources.filter((s) => !served.has(s)), ...served];
     }
-    return drawn;
+    return [...drawn].map(([src, calls]) => ({ src, calls }));
   }
 
   /** A source's own call ceiling for one poll, or undefined when only the

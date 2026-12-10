@@ -104,6 +104,58 @@ describeBackends("priority across names", (backend) => {
     expect(order).toEqual(["report", "embed", "embed"]);
   });
 
+  it("does not let a name carry its backlog past another name's priority", async () => {
+    // Two units free at once. The name with the highest head must not take
+    // both: what stands behind its head is a backlog at 0, and the other
+    // name has work at 5.
+    const worker = backend.worker({ pollIntervalMs: 20, concurrency: 4, resources: { gpu: 2 } });
+    const order: number[] = [];
+    for (const name of ["query", "ingest"]) {
+      worker.task(name, { resource: "gpu" }, async (_ctx, payload) => {
+        order.push(payload.priority as number);
+        await sleep(50);
+      });
+    }
+
+    const ids: string[] = [];
+    for (const [name, priority] of [
+      ["query", 10],
+      ["query", 0],
+      ["query", 0],
+      ["ingest", 5],
+      ["ingest", 5],
+    ] as const) {
+      ids.push((await client.submit(name, { priority }, { priority })).id);
+    }
+    await drain(ids, worker);
+
+    expect(order).toEqual([10, 5, 5, 0, 0]);
+  });
+
+  it("orders calls by priority, a batch filling from its own name", async () => {
+    // With batches, what priority orders is the calls: the next call goes
+    // to the name whose first due task ranks highest. A batch is filled from
+    // its own name, so the task at 10 brings one at 0 along — and no more
+    // than that one call's worth.
+    const worker = backend.worker({ pollIntervalMs: 20, concurrency: 2 });
+    const order: string[] = [];
+    for (const name of ["embed", "report"]) {
+      worker.task(name, { batch: 2 }, async () => {
+        order.push(name);
+        await sleep(50);
+      });
+    }
+
+    const ids = [
+      ...(await submitMany("embed", 1, { priority: 10 })),
+      ...(await submitMany("embed", 3)),
+      ...(await submitMany("report", 4, { priority: 5 })),
+    ];
+    await drain(ids, worker);
+
+    expect(order).toEqual(["embed", "report", "report", "embed"]);
+  });
+
   it("does not let a task that is not due lend its priority", async () => {
     // The head is the first row a draw would *take*. A delayed task outranks
     // nothing until it is due, however high its priority.

@@ -88,6 +88,56 @@ async def test_priority_decides_between_names_sharing_only_the_worker_budget(bac
     assert order == ["report", "embed", "embed"]
 
 
+async def test_a_name_does_not_carry_its_backlog_past_another_names_priority(backend):
+    """Two units free at once. The name with the highest head must not take
+    both: what stands behind its head is a backlog at 0, and the other name
+    has work at 5."""
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, concurrency=4, resources={"gpu": 2})
+    order: list[int] = []
+
+    async def handler(ctx, payload):
+        order.append(payload["priority"])
+        await asyncio.sleep(0.05)
+
+    for name in ("query", "ingest"):
+        worker.register(name, handler, resource="gpu")
+
+    ids = []
+    for name, priority in (("query", 10), ("query", 0), ("query", 0), ("ingest", 5), ("ingest", 5)):
+        ids.append((await client.submit(name, {"priority": priority}, priority=priority)).id)
+    await _drain(client, ids, worker)
+
+    assert order == [10, 5, 5, 0, 0]
+
+
+async def test_priority_orders_calls_and_a_batch_fills_from_its_own_name(backend):
+    """With batches, what priority orders is the calls: the next call goes to
+    the name whose first due task ranks highest. A batch is filled from its
+    own name, so the task at 10 brings one at 0 along — and no more than
+    that one call's worth."""
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, concurrency=2)
+    order: list[str] = []
+
+    def member(name: str):
+        async def handler(items):
+            order.append(name)
+            await asyncio.sleep(0.05)
+
+        return handler
+
+    for name in ("embed", "report"):
+        worker.register(name, member(name), batch=2)
+
+    ids = [(await client.submit("embed", {}, priority=10)).id]
+    ids += [(await client.submit("embed", {})).id for _ in range(3)]
+    ids += [(await client.submit("report", {}, priority=5)).id for _ in range(4)]
+    await _drain(client, ids, worker)
+
+    assert order == ["embed", "report", "report", "embed"]
+
+
 async def test_a_task_that_is_not_due_does_not_lend_its_priority(backend):
     """The head is the first row a draw would *take*. A delayed task outranks
     nothing until it is due, however high its priority."""

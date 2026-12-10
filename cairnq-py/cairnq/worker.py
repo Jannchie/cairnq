@@ -249,6 +249,14 @@ class _ClaimPlanner:
         draw — with a single source there is no order to decide — and a source
         it reports nothing due for is skipped rather than drawn empty.
 
+        While sources compete, a draw is **one call**, and the head of the
+        source that drew is read again before the next: a draw that took
+        everything it had room for would carry the tasks behind its head
+        along with it, and a `query` at 10 followed by a backlog at 0 would
+        take both GPU units from an `ingest` at 5. The last source left with
+        anything due has nobody to be compared with and takes the rest of
+        the budget in one draw.
+
         Among sources at the same priority, least-recently-served goes first —
         in a fixed order the first source would take every free slot and the
         rest would starve behind its backlog. A source moves to the back only when a draw actually gave it
@@ -268,48 +276,78 @@ class _ClaimPlanner:
         `split` is the worker's `_deliveries`: rows become handler calls there, so
         spending the budget against its result is the only way the two cannot
         disagree."""
-        order: list[_ClaimSource] = list(self._sources)
-        open_ = [src for src in order if self._headroom(src, {}) != 0]
-        if len(open_) > 1:
-            head = await heads([name for src in open_ for name in src.names])
-            top = {
-                src: max((head[n] for n in src.names if n in head), default=None)
-                for src in open_
-            }
-            # The sort is stable, so sources at one priority keep the order they
-            # came in — least recently served first.
-            order = sorted(
-                (src for src in open_ if top[src] is not None),
-                key=lambda src: -top[src],
-            )
-        drawn: list[tuple[_ClaimSource, list[tuple[_Registration | None, list[Task]]]]] = []
+        open_ = [src for src in self._sources if self._headroom(src, {}) != 0]
+        # Keyed by source, in the order each was first served.
+        drawn: dict[_ClaimSource, list[tuple[_Registration | None, list[Task]]]] = {}
         left = free
         # Resource units this poll has already drawn. `_in_flight` only moves
         # when a call is dispatched, which happens after this whole plan returns
         # — so without a local tally two sources sharing a resource would each
         # see its full ceiling and together overshoot it.
         taken: dict[str, int] = {}
-        for src in order:
-            if left <= 0:
-                break
+
+        def quota_of(src: _ClaimSource) -> int:
             own = self._headroom(src, taken)
-            quota = left if own is None else min(own, left)
-            if quota <= 0:
-                continue
+            return left if own is None else min(own, left)
+
+        async def draw(src: _ClaimSource, quota: int) -> bool:
+            nonlocal left
             rows = await claim(list(src.names), src.batch * quota)
             if not rows:
-                continue
+                return False
             calls = split(rows)
-            drawn.append((src, calls))
+            drawn.setdefault(src, []).extend(calls)
             left -= len(calls)
             if src.resource is not None:
                 taken[src.resource] = taken.get(src.resource, 0) + len(calls)
+            return True
+
+        if len(open_) == 1:
+            await draw(open_[0], quota_of(open_[0]))
+        elif len(open_) > 1:
+            # The priority of each source's first due row; absent when it has none.
+            top: dict[_ClaimSource, int] = {}
+
+            async def read(sources: list[_ClaimSource]) -> None:
+                head = await heads([name for src in sources for name in src.names])
+                for src in sources:
+                    best = max((head[n] for n in src.names if n in head), default=None)
+                    if best is None:
+                        top.pop(src, None)
+                    else:
+                        top[src] = best
+
+            await read(open_)
+            # Least recently served first, and kept that way: a source that
+            # draws goes to the back, so sources at one priority take turns
+            # here too.
+            line = [src for src in open_ if src in top]
+            while left > 0:
+                nxt: _ClaimSource | None = None
+                for src in line:
+                    if quota_of(src) <= 0:
+                        continue
+                    if nxt is None or top[src] > top[nxt]:
+                        nxt = src
+                if nxt is None:
+                    break
+                src = nxt
+                line = [other for other in line if other is not src]
+                contested = any(quota_of(other) > 0 for other in line)
+                # Nothing came back: another worker took its rows since the read.
+                if not await draw(src, 1 if contested else quota_of(src)):
+                    continue
+                if left <= 0 or not contested:
+                    continue
+                await read([src])
+                if src in top:
+                    line.append(src)
         if drawn:
-            served = [src for src, _ in drawn]
+            served = list(drawn)
             self._sources = (
                 tuple(s for s in self._sources if s not in served) + tuple(served)
             )
-        return drawn
+        return list(drawn.items())
 
     def _headroom(self, src: _ClaimSource, taken: dict[str, int]) -> int | None:
         """A source's own call ceiling for one poll, or None when only the

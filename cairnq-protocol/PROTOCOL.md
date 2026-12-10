@@ -486,12 +486,21 @@ record. Consequences worth stating:
   giving a name a `batch` or a `resource` would silently change what its
   priority is compared against. Both SDKs close that gap: when more than one
   draw could claim, they first read `claim_heads` — for each name, the priority
-  of the first due row its draw would take — and serve the draws in descending
-  order of it. A task at priority 10 is therefore claimed before a task at 0
-  whenever one worker could run either, whichever names they carry; a draw with
-  no due row is skipped rather than executed empty. What it does not do is
-  preempt: a call already running finishes first, and a high-priority task in a
-  batched name still rides in a batch with whatever else that draw took.
+  of the first due row its draw would take — and give the next **call** to the
+  draw that leads, reading that draw's head again before the call after it. One
+  call at a time, because a draw that took everything it had room for would
+  carry the rows behind its head along: a `query` at 10 with a backlog at 0
+  would take two free units from an `ingest` at 5. A task at priority 10 is
+  therefore claimed before a task at 0 whenever one worker could run either,
+  whichever names they carry; a draw with no due row is skipped rather than
+  executed empty, and the last draw left with anything due takes the rest of
+  the budget in one statement. What it does not do is preempt, or split a
+  batch: a call already running finishes first, and a batch is filled from its
+  own name, so a high-priority task in a batched name rides with the tasks
+  next in line for that name, whatever their priority — one call's worth.
+  The heads are read before the claims and not locked, so between workers
+  the order is as good as the read: a row another worker takes in between
+  costs this one a draw that comes back empty, never a wrong claim.
 
   Between draws at the same priority, an SDK
   serving them in a fixed order lets the first name take the whole budget every
