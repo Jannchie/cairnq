@@ -130,8 +130,8 @@ A worker **leases** a task rather than popping it:
   SDK does that differently — see "Concurrency, limits & security"). Claim order is
   deterministic in both dialects: `priority desc, run_at_ms asc, id asc` — FIFO
   at millisecond granularity, with same-millisecond ties broken stably by the id
-  (its random half decides, not submit order). `list` breaks its
-  `created_at_ms desc` ties the same way.
+  (its random half decides, not submit order). `list` is ordered by the id
+  alone, newest first — see "Operations".
   - **By `run_at_ms`, not `created_at_ms`.** The two are the same number for a
     task that was never delayed or retried (`insert_task` sets
     `run_at_ms = now + delay`), so ordinary FIFO is unchanged; they differ only
@@ -395,6 +395,38 @@ removed.
 `name` gains nothing from any of this in `purge`: no index covers it, so it is a
 residual predicate whichever form it takes. The plans are pinned by tests rather
 than by these paragraphs (`test_query_plans.py`).
+
+**`list` returns tasks newest first, ordered by `id desc`.** An id is a ULID, so
+that is creation order to the millisecond — by the clock of the SDK that minted
+it, with tasks of one millisecond in the order their random halves sort — and it
+is the one order an index already holds: the primary key. The first page of an
+unfiltered `list` therefore costs its `limit`. Ordered by `created_at_ms`, which
+no index covers, it cost a sort of the whole table.
+
+Paging is by cursor. `before_id` restricts the result to tasks whose id sorts
+before it, so the id of the last task of one page is the cursor for the next,
+and an empty page is the end. The cursor is a position, not a reference: the
+task it names may have been purged since. Two things follow that `offset` cannot
+offer. A page costs the same wherever it is, being a seek to the cursor rather
+than a walk past everything before it; and tasks submitted while a caller pages
+do not move the pages still to come, because a new id sorts after every cursor
+already handed out. (An SDK whose clock runs behind mints ids that sort earlier
+than their arrival, so a task from one can land among pages already read.)
+`offset` is still accepted, alone or after a cursor, and still reads and
+discards what it skips.
+
+The cursor is an optional filter like the others and is specialized like them:
+supplied, `(:before_id is null or id < :before_id)` runs as `id < :before_id`.
+Left in its optional form it would be a per-row check on a scan from the newest
+task down — the walk the cursor exists to avoid.
+
+With another filter the planner has two ways to answer and picks by its
+statistics: read what the filter's index matches and sort it, or walk the key in
+order and discard what does not match. The chain filters (`root_id`,
+`correlation_id`) match a handful of rows and keep their index under a cursor,
+which is pinned by test. For `status`, `queue` and `name` either plan can be the
+cheaper one, and the worst case of both is one pass over the table — what every
+unfiltered `list` used to cost.
 
 `get_status` / `get_status_by_key` are the **status-only probes** behind the wait
 loop: `id` and `status` alone, because a waiting caller asks nothing but "is it

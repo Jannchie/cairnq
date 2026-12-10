@@ -109,6 +109,7 @@ PURGE_BASE = {"before_ms": 10**12, "queue": None, "status": None, "name": None, 
 LIST_BASE = {
     "status": None, "queue": None, "name": None,
     "root_id": None, "correlation_id": None, "limit": 50, "offset": 0,
+    "before_id": None,
 }
 
 # Every filtered shape these two statements can be asked for, and the index it
@@ -139,6 +140,42 @@ def test_a_filtered_statement_reaches_its_index(planned, statement, filters, ind
     assert "SCAN cairnq_tasks" not in got, (
         f"{statement} {filters} reads the whole table, so the filter buys nothing: {got}"
     )
+
+
+#: The primary key's index — what `order by id` is read from.
+PRIMARY_KEY = "sqlite_autoindex_cairnq_tasks_1"
+
+
+def test_list_unfiltered_reads_newest_first_from_the_primary_key(planned):
+    """The first page of everything must cost its `limit`, not the table: read
+    in id order from the primary key, with no sort for LIMIT to wait behind.
+    Ordered by created_at_ms, which nothing indexes, this was a full sort."""
+    got = plan(planned, "list", LIST_BASE)
+    assert PRIMARY_KEY in got, got
+    assert "TEMP B-TREE" not in got, f"list now sorts instead of reading in order: {got}"
+
+
+def test_list_cursor_seeks_instead_of_walking_to_its_page(planned):
+    """A page after the first starts AT the cursor. In its optional form the
+    cursor is only a per-row check on a scan from the newest task down, which is
+    what `offset` cost and what the cursor exists to avoid."""
+    got = plan(planned, "list", {**LIST_BASE, "before_id": "id2000"})
+    assert f"{PRIMARY_KEY} (id<?)" in got, f"the cursor is no longer a range on the key: {got}"
+    assert "TEMP B-TREE" not in got, f"a cursor page now sorts: {got}"
+
+
+@pytest.mark.parametrize(
+    "filters,index",
+    [({"root_id": "r7"}, "cairnq_tasks_root_idx"),
+     ({"correlation_id": "c7"}, "cairnq_tasks_correlation_idx")],
+    ids=["root_id", "correlation_id"],
+)
+def test_list_chain_query_keeps_its_index_under_a_cursor(planned, filters, index):
+    """A chain's tasks are a handful among everything: paging through them must
+    keep seeking the chain's index and sort that handful, not walk the primary
+    key filtering for them."""
+    got = plan(planned, "list", {**LIST_BASE, **filters, "before_id": "id2000"})
+    assert index in got, f"list {filters} with a cursor no longer reads {index}: {got}"
 
 
 def test_purge_unfiltered_reads_in_completion_order(planned):
