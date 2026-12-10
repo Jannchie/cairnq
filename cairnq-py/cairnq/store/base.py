@@ -432,6 +432,20 @@ class TaskStore(ABC):
                 # key row away — between our statements' snapshots. A vanished
                 # task means the key is free after all, whatever the strategy.
                 rows = await fetch("get", {"id": existing[0]["task_id"]})
+                # A queued task past its deadline is finished in every way but
+                # the row: no worker will run it, and the sweep that says so
+                # runs only when a worker polls. Settle it here, so the
+                # strategy decides on what the task is — reusing it would hand
+                # the caller a task that can only fail as expired, and
+                # replacing it would record a cancel nobody asked for.
+                if (
+                    conflict != "reject"
+                    and rows
+                    and rows[0]["status"] == "queued"
+                    and rows[0]["expires_at_ms"] is not None
+                ):
+                    await fetch("expire_queued", {"expired_error": EXPIRED_ERROR_JSON})
+                    rows = await fetch("get", {"id": existing[0]["task_id"]})
                 if rows:
                     if conflict == "reject":
                         raise AlreadyExists(key)

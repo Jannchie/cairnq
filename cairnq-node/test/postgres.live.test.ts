@@ -46,7 +46,8 @@ suite("postgres live", () => {
     // Migration 0011. Postgres does not index the referencing side of a foreign
     // key, so the cascade behind every purged task read the whole key table.
     const { rows } = await admin.query(
-      "select indexname from pg_indexes where tablename = 'cairnq_task_keys'",
+      "select indexname from pg_indexes " +
+        "where schemaname = current_schema() and tablename = 'cairnq_task_keys'",
     );
     expect(rows.map((r) => r.indexname)).toContain("cairnq_task_keys_task_idx");
   });

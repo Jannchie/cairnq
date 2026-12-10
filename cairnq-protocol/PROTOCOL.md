@@ -259,6 +259,14 @@ not.
   not the work; bounding the work is `max_run_ms`.
 - An explicit `retry` clears `expires_at_ms`. The deadline belonged to the
   submit, and a task retried by hand is meant to run.
+- A keyed `submit` that finds its key on a queued task with a deadline runs
+  `expire_queued` before its strategy reads the task. An overdue task no worker
+  has swept yet is therefore `failed`/`expired` by the time the strategy
+  decides: `reuse` and `reuse-succeeded` insert a new task instead of handing
+  back one that can only fail, and `replace` finds nothing left to cancel.
+  `reject` raises either way and sweeps nothing.
+- Until it is swept an overdue task is still a `queued` row, and counts toward
+  `queue_depth` like any other.
 
 The sweep is driven by workers, at the cadence of lease recovery. With no
 worker polling, an overdue task stays `queued` in the table — still never
@@ -274,7 +282,8 @@ has been upgraded.
 matches `queued` rows alone, so a running task is left untouched — no cancel
 request is recorded — and the answer is the same "no row" a terminal or unknown
 task gives. A row back therefore means exactly one thing: the task is `canceled`
-and its handler never ran. `cancel_by_key` takes the same flag.
+and no handler was running it — it was waiting for a worker, for its first
+attempt or for a retry. `cancel_by_key` takes the same flag.
 
 **`call` with cancel-on-timeout** is SDK orchestration, not a statement: when the
 wait times out, the SDK issues an ordinary `cancel` (queued → `canceled`, running

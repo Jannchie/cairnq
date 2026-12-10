@@ -48,7 +48,8 @@ async def test_the_key_tables_foreign_key_is_indexed(pg_client):
         indexes = {
             r["indexname"]
             for r in await admin.fetch(
-                "select indexname from pg_indexes where tablename = 'cairnq_task_keys'"
+                "select indexname from pg_indexes "
+                "where schemaname = current_schema() and tablename = 'cairnq_task_keys'"
             )
         }
     finally:
