@@ -130,7 +130,10 @@ for item in items:
 
 Settling twice is a no-op, so there is no `finalized_ids` set to keep. Everything
 else stays per task: each has its own lease, `attempt`, backoff and cancel flag,
-and one shared heartbeat renews only the ones still in play.
+and one shared heartbeat renews only the ones still in play. Errors are per task
+too: a `LostLease` raised through one item leaves the tasks whose lease is gone
+as they are and fails the rest retryably, and a write to an item the handler
+already settled raises `AlreadySettled` instead.
 
 **`concurrency` counts handler calls, not tasks**, so it is independent of batch
 size: a call carrying 256 tasks is one of them, and `batch=256` fills at the

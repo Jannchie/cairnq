@@ -430,11 +430,13 @@ settle itself is settled by how the call ended.**
 | returns | `succeeded` |
 | throws / raises anything | retryable `fail`, each with its own backoff |
 | throws / raises `TaskError(retryable=false)` | permanent `fail` |
-| throws / raises `LostLease` | retryable `fail` for every task **except the one that lost its lease**, which is left alone |
+| throws / raises `LostLease` | retryable `fail` for every task **except those whose lease is lost**, which are left alone |
 
 `LostLease` is the one error that is about a single task. It means a write
 through one context was refused because that task is no longer this worker's,
-so nothing more can be recorded for it — and nothing is. It says nothing about
+so nothing more can be recorded for it — and nothing is. The same holds for
+every context flagged lease-lost by then, whichever of them the error came
+through: the heartbeat may have found several gone. It says nothing about
 the rest of the batch, which still hold their leases and are failed like the
 leftovers of any other error. (An SDK that instead records nothing for the whole
 call leaves them `running` with no heartbeat until each lease expires.) A write
