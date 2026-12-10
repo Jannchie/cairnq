@@ -170,6 +170,73 @@ async def test_a_plain_function_that_returns_a_coroutine_still_awaits_its_contex
     assert after.result == {"progress": 0.25, "canceled": False}
 
 
+async def test_a_coroutine_a_plain_function_returned_waits_on_abort_without_stopping_the_loop(
+    backend,
+):
+    # That coroutine runs on the worker's loop. A threading.Event waited on
+    # there blocks the loop for good: the heartbeat that would set it never
+    # runs, and every other task of the worker stops with it.
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, lease_ms=600)
+    seen: dict = {}
+
+    async def work(ctx):
+        seen["event"] = type(ctx.abort_event)
+        await asyncio.wait_for(ctx.abort_event.wait(), 5)
+        seen["cancel_requested"] = ctx.cancel_requested
+
+    worker.task("job")(lambda ctx: work(ctx))
+
+    task = await client.submit("job", {})
+    async with worker.background():
+
+        async def running() -> bool:
+            return (await client.get(task.id)).status == "running"
+
+        await wait_for(running, timeout_s=5.0)
+        await client.cancel(task.id)
+        await wait_for(lambda: all_terminal(client, [task.id]), timeout_s=5.0)
+
+    assert seen == {"event": asyncio.Event, "cancel_requested": True}
+    assert (await client.get(task.id)).status == "canceled"
+
+
+def test_a_call_that_finished_as_its_wait_gave_up_returns_its_result(monkeypatch):
+    # The blocked thread looks up every half second. A call that completes
+    # between that wait timing out and the check that follows is done, and
+    # was read as a call that had itself timed out.
+    import concurrent.futures
+
+    class _Late(concurrent.futures.Future):
+        gave_up = False
+
+        def result(self, timeout=None):
+            if timeout is not None and not self.gave_up:
+                self.gave_up = True
+                raise concurrent.futures.TimeoutError
+            return super().result(timeout)
+
+    late = _Late()
+    late.set_result("done")
+
+    def submit(coro, loop):
+        coro.close()
+        return late
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+
+    class _Ctx:
+        def _on_abort(self, hook):
+            pass
+
+        async def heartbeat(self):
+            return "unused"
+
+    sync = SyncTaskContext(_Ctx(), object())  # type: ignore[arg-type]
+    assert sync.heartbeat() == "done"
+    assert late.gave_up
+
+
 async def test_the_sync_context_has_every_public_member_and_none_of_them_is_a_coroutine(backend):
     client = await backend.client()
     await client.submit("job", {})

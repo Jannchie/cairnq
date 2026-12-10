@@ -78,7 +78,9 @@ the cancel in, so the signal lags the request by up to a third of the lease.
 
 A Python handler written as a plain `def` runs on a thread and gets the same
 `ctx` with blocking methods: `ctx.progress(0.5)`, `if ctx.canceled(): return`,
-`ctx.abort_event.wait(timeout)` (a `threading.Event` there).
+`ctx.abort_event.wait(timeout)` (a `threading.Event` there; a plain function
+that returns a coroutine runs that coroutine on the loop, and reads the
+context as an async handler does).
 
 ### Batch delivery (optional)
 

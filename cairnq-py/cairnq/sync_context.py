@@ -43,6 +43,12 @@ class SyncTaskContext:
 
     `abort_event` is a `threading.Event` here: `ctx.abort_event.wait(timeout)`
     is a sleep that a cancel request or a lost lease cuts short.
+
+    One kind of handler holds this context on the worker's loop rather than
+    on a thread: a plain function that returns a coroutine, which the worker
+    awaits. There every member reads as the async context's does — a method
+    returns its coroutine, and `abort_event` is the `asyncio.Event` — since
+    anything that blocked would block the loop that has to do the work.
     """
 
     def __init__(self, ctx: TaskContext, loop: asyncio.AbstractEventLoop):
@@ -54,10 +60,20 @@ class SyncTaskContext:
         ctx._on_abort(self._abort.set)
 
     @property
-    def abort_event(self) -> threading.Event:
+    def abort_event(self) -> threading.Event | asyncio.Event:
         """Set at the moment `aborted` turns true: the lease was lost, or a
-        cancel was requested."""
+        cancel was requested. A `threading.Event` on the handler's thread;
+        on the worker's loop, the async context's `asyncio.Event` — waiting
+        on a threading one there would stop the loop that sets it."""
+        if self._on_loop():
+            return self._ctx.abort_event
         return self._abort
+
+    def _on_loop(self) -> bool:
+        try:
+            return asyncio.get_running_loop() is self._loop
+        except RuntimeError:
+            return False
 
     def progress(self, value: float | None, message: str | None = None) -> Task:
         return self._run(self._ctx.progress(value, message))
@@ -99,11 +115,7 @@ class SyncTaskContext:
         return call
 
     def _run(self, coro: Coroutine[Any, Any, Any]) -> Any:
-        try:
-            running: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
-        if running is self._loop:
+        if self._on_loop():
             # On the worker's loop after all: a plain function that handed back a
             # coroutine, which the worker awaits on the loop with the context it
             # was called with. Blocking here would wait on the very thread that
@@ -128,8 +140,10 @@ class SyncTaskContext:
                 ) from None
             except concurrent.futures.TimeoutError:
                 if future.done():
-                    # The call itself timed out; that is its answer.
-                    raise
+                    # Either the call finished in the instant after this
+                    # wait gave up, or the timeout is the call's own. Its
+                    # outcome says which: the result, or what it raised.
+                    return future.result()
                 if self._loop.is_closed():
                     # Accepted by a loop that then closed without running it.
                     # Without this the thread would wait for ever, and the
