@@ -249,8 +249,14 @@ class ClaimPlanner {
     heads: (names: string[]) => Promise<Map<string, number>>,
     split: (rows: Task[]) => [Registration | undefined, Task[]][],
   ): Promise<Draw[]> {
+    // The sources as they stood when this plan began. A handler registered
+    // while a claim below is in flight replaces them (see rebuild), and
+    // turning the order of the old ones into the new list would put a source
+    // back that no longer exists — its names drawn twice per poll, and
+    // without the resource they have since been given.
+    const sources = this.sources;
     const none = new Map<string, number>();
-    const open = this.sources.filter((src) => this.headroom(src, none) !== 0);
+    const open = sources.filter((src) => this.headroom(src, none) !== 0);
     // Keyed by source, in the order each was first served.
     const drawn = new Map<ClaimSource, Draw["calls"]>();
     let left = free;
@@ -306,7 +312,7 @@ class ClaimPlanner {
         if (top.has(src)) line.push(src);
       }
     }
-    if (drawn.size) {
+    if (drawn.size && this.sources === sources) {
       const served = new Set(drawn.keys());
       this.sources = [...this.sources.filter((s) => !served.has(s)), ...served];
     }

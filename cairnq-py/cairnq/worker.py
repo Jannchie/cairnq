@@ -276,7 +276,13 @@ class _ClaimPlanner:
         `split` is the worker's `_deliveries`: rows become handler calls there, so
         spending the budget against its result is the only way the two cannot
         disagree."""
-        open_ = [src for src in self._sources if self._headroom(src, {}) != 0]
+        # The sources as they stood when this plan began. A handler registered
+        # while a claim below is in flight replaces them (see rebuild), and
+        # turning the order of the old ones into the new tuple would put a
+        # source back that no longer exists — its names drawn twice per poll,
+        # and without the resource they have since been given.
+        sources = self._sources
+        open_ = [src for src in sources if self._headroom(src, {}) != 0]
         # Keyed by source, in the order each was first served.
         drawn: dict[_ClaimSource, list[tuple[_Registration | None, list[Task]]]] = {}
         left = free
@@ -342,7 +348,7 @@ class _ClaimPlanner:
                 await read([src])
                 if src in top:
                     line.append(src)
-        if drawn:
+        if drawn and self._sources is sources:
             served = list(drawn)
             self._sources = (
                 tuple(s for s in self._sources if s not in served) + tuple(served)
