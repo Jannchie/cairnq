@@ -70,8 +70,10 @@ class TaskContext:
 
     @property
     def max_attempts(self) -> int:
-        """The attempts this task was submitted with; `attempt == max_attempts`
-        is the last one — a retryable failure now is final."""
+        """The attempts this task was submitted with. `attempt >= max_attempts`
+        is the last one — a retryable failure now is final. Compare with `>=`:
+        a task retried by hand keeps counting, so its attempt can be past the
+        number."""
         return self._task.max_attempts
 
     @property

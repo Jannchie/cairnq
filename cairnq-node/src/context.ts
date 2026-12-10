@@ -62,8 +62,9 @@ export class TaskContext {
   get attempt(): number {
     return this.task.attempt;
   }
-  /** The attempts this task was submitted with; `attempt === maxAttempts` is the
-   * last one — a retryable failure now is final. */
+  /** The attempts this task was submitted with. `attempt >= maxAttempts` is the
+   * last one — a retryable failure now is final. Compare with `>=`: a task
+   * retried by hand keeps counting, so its attempt can be past the number. */
   get maxAttempts(): number {
     return this.task.max_attempts;
   }
