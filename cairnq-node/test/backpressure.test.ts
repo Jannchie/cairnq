@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AlreadyExists, CairnQ, QueueFull, Worker } from "../src/index.js";
 import { QueueDepthGate } from "../src/backpressure.js";
 import { SQLiteStore } from "../src/store/sqlite.js";
-import { freshDbPath, sleep, waitFor } from "./helpers.js";
+import { freshDbPath, sleep, succeedNext, waitFor } from "./helpers.js";
 
 let dbPath: string;
 let client: CairnQ;
@@ -133,6 +133,43 @@ describe("QueueDepthGate", () => {
       ).rejects.toThrow(QueueFull);
       expect((await client.getByKey("k"))?.id).toBe(first.id);
       expect(await client.queueDepth("default", 10)).toBe(9);
+    } finally {
+      await gated.close();
+    }
+  });
+
+  it("gates a key whose task is finished, unless its result is reused", async () => {
+    // What skips the gate is the submit adding no row, not the key existing.
+    // Under a finished task `reuse` inserts, and so does `reuse-succeeded`
+    // when the task failed — both wait like any other insert. Only a
+    // succeeded task read as a cached result comes back from a full queue at
+    // once.
+    const gated = CairnQ.sqlite(dbPath, { maxQueueDepth: 1, maxQueueWaitMs: 120 });
+    await gated.connect();
+    try {
+      const done = await gated.submit("job", {}, { key: "done" });
+      await succeedNext(client);
+      const failed = await gated.submit("job", {}, { key: "failed" });
+      await client.store.claim({ queues: ["default"], workerId: "w1", leaseMs: 5_000 });
+      await client.store.fail({
+        taskId: failed.id,
+        workerId: "w1",
+        error: { code: "boom" },
+        retryable: false,
+      });
+      await gated.submit("job", {}); // the queue is full again
+
+      await expect(gated.submit("job", {}, { key: "done" })).rejects.toThrow(QueueFull);
+      await expect(
+        gated.submit("job", {}, { key: "failed", conflict: "reuse-succeeded" }),
+      ).rejects.toThrow(QueueFull);
+      const cached = await gated.submit(
+        "job",
+        {},
+        { key: "done", conflict: "reuse-succeeded" },
+      );
+      expect(cached.id).toBe(done.id);
+      expect(cached.status).toBe("succeeded");
     } finally {
       await gated.close();
     }

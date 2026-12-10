@@ -687,7 +687,9 @@ CairnQ targets same-host coordination. Know the edges:
   de-duplicated work adds no depth, so a full queue has nothing to push back on.
   That lookup is a hint taken outside the key's lock; if the recorded task
   finishes or is purged before the transaction re-reads it, the insert that
-  follows is one more ungated row within the same soft bound.
+  follows is ungated. That is one row per key each time the race is lost, and
+  it comes on top of the overshoot above rather than out of it: the bound stays
+  soft, by a little more.
 - **No in-database authorization.** Unlike a Postgres role model, any process that
   can open the SQLite file has full read/write access and executes SQL directly.
   Protect the file with OS permissions; treat DB access as full trust.
