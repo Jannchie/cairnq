@@ -96,7 +96,7 @@ class Retention:
                 f"retention first_sweep_delay_ms must be >= 0, got {self.first_sweep_delay_ms}"
             )
         # Fail fast on the store's own purge rules (terminal status, cutoff and
-        # limit bounds): the sweep runs an hour from now, and its errors only
+        # limit bounds): the sweep runs later, on a timer, and its errors only
         # surface via on_error.
         for rule in rules:
             validate_purge_input(
@@ -135,6 +135,11 @@ class RetentionSweeper:
         self._retention = retention
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        # Sweeps in flight — the loop's own and the ones called directly.
+        # stop() waits for all of them, not just the loop's.
+        self._sweeps = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
 
     def start(self) -> None:
         """Begin sweeping. Idempotent, and a no-op outside a running loop.
@@ -151,12 +156,17 @@ class RetentionSweeper:
         self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
-        """Stop sweeping and wait for the sweep in flight, if any."""
-        if self._task is None:
+        """Stop sweeping and wait for the sweeps in flight, if any — the
+        loop's, and any `sweep()` somebody called directly. Either is cut
+        short after the statement it is in, so that no purge outlives the
+        store the caller is about to close."""
+        task, self._task = self._task, None
+        if task is None and not self._sweeps:
             return
         self._stop.set()
-        task, self._task = self._task, None
-        await task
+        if task is not None:
+            await task
+        await self._idle.wait()
         # Cleared now that the loop is provably gone. `_stop` is how a sweep in
         # flight cuts itself short, so leaving it set silently truncated a later
         # on-demand sweep() — a supported call — to its first batch, and made a
@@ -199,7 +209,20 @@ class RetentionSweeper:
     async def sweep(self) -> int:
         """Delete everything past the cutoff now, in bounded batches, and return
         how many rows went. The scheduled loop calls this; call it directly to
-        drain on demand — after a backfill, or from a maintenance command."""
+        drain on demand — after a backfill, or from a maintenance command.
+
+        A `stop()` (closing the handle) ends it after the statement in
+        flight; it then returns what it had deleted so far."""
+        self._sweeps += 1
+        self._idle.clear()
+        try:
+            return await self._drain()
+        finally:
+            self._sweeps -= 1
+            if not self._sweeps:
+                self._idle.set()
+
+    async def _drain(self) -> int:
         limit = self._retention.limit
         deleted = 0
         for rule in self._retention.rules():
@@ -219,6 +242,8 @@ class RetentionSweeper:
                 # Hand the loop back between batches: a large drain must not
                 # starve the submits and claims sharing this process.
                 await asyncio.sleep(0)
+                if self._stop.is_set():
+                    return deleted
         return deleted
 
     async def _sleep(self, ms: float) -> None:

@@ -123,6 +123,9 @@ export class RetentionSweeper {
   private wake!: () => void;
   /** The loop itself, awaited by stop() so no purge outlives the store. */
   private loop: Promise<void> | null = null;
+  /** Sweeps in flight — the loop's own and the ones called directly.
+   * stop() waits for all of them, not just the loop's. */
+  private readonly sweeps = new Set<Promise<number>>();
   private readonly intervalMs: number;
   private readonly firstSweepDelayMs: number;
   /** Rows per purge statement while draining — see DEFAULT_LIMIT. */
@@ -156,7 +159,7 @@ export class RetentionSweeper {
     this.arm();
     this.purgeInputs = rules.map((rule) => ({ ...rule, limit: this.limit }));
     // Fail fast on the store's own purge rules (terminal status, cutoff >= 0):
-    // the sweep runs an hour from now, and its errors only surface via onError.
+    // the sweep runs later, on a timer, and its errors only surface via onError.
     for (const input of this.purgeInputs) validatePurgeInput(input);
   }
 
@@ -175,13 +178,21 @@ export class RetentionSweeper {
     this.stopSignal = new Promise<void>((resolve) => (this.wake = resolve));
   }
 
-  /** Stop sweeping and wait for the sweep in flight, if any. */
+  /**
+   * Stop sweeping and wait for the sweeps in flight, if any — the loop's, and
+   * any `sweep()` somebody called directly. Either is cut short after the
+   * statement it is in, so that no purge outlives the store the caller is
+   * about to close.
+   */
   async stop(): Promise<void> {
     this.stopping = true;
     this.active = false;
     this.wake();
     await this.loop;
     this.loop = null;
+    // Settled, not resolved: a direct sweep that failed has its own caller
+    // to tell.
+    await Promise.allSettled([...this.sweeps]);
     // Cleared, and the signal re-armed, now that the loop is provably gone.
     // `stopping` is how a sweep in flight cuts itself short, so leaving it set
     // would silently truncate a later on-demand sweep() — a supported call — to
@@ -220,8 +231,19 @@ export class RetentionSweeper {
    * Delete everything past the cutoff now, in bounded batches, and return how
    * many rows went. The scheduled loop calls this; call it directly to drain on
    * demand — after a backfill, or from a maintenance command.
+   *
+   * A `stop()` (closing the handle) ends it after the statement in flight; it
+   * then resolves with what it had deleted so far.
    */
-  async sweep(): Promise<number> {
+  sweep(): Promise<number> {
+    const drain = this.drain();
+    this.sweeps.add(drain);
+    const done = (): void => void this.sweeps.delete(drain);
+    drain.then(done, done);
+    return drain;
+  }
+
+  private async drain(): Promise<number> {
     let deleted = 0;
     for (const input of this.purgeInputs) {
       for (;;) {
@@ -232,6 +254,7 @@ export class RetentionSweeper {
         // Hand the loop back between batches: a large drain must not starve the
         // submits and claims sharing this process. Ref'd — see sleep().
         await this.sleep(0, true);
+        if (this.stopping) return deleted;
       }
     }
     return deleted;

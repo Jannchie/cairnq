@@ -282,11 +282,15 @@ describe("retention drains", () => {
         await sweeper.stop();
       }
     };
+    const drawn: number[] = [];
     for (let i = 0; i < 20; i++) {
       const nap = await firstNap({});
       expect(nap).toBeGreaterThanOrEqual(15_000);
       expect(nap).toBeLessThanOrEqual(45_000);
+      drawn.push(nap);
     }
+    // Jittered: replicas booted together must not all sweep in one second.
+    expect(new Set(drawn).size).toBeGreaterThan(1);
     expect(await firstNap({ intervalMs: 20 })).toBe(20);
     expect(await firstNap({ firstSweepDelayMs: 0 })).toBe(0);
     expect(() => new RetentionSweeper(scriptedStore(), { olderThanMs: 0, firstSweepDelayMs: -1 })).toThrow(
@@ -315,6 +319,36 @@ describe("retention drains", () => {
     const startedAt = Date.now();
     await sweeper.stop();
     expect(Date.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it("waits for an on-demand sweep when stopped, and cuts it short", async () => {
+    // close() stops the sweeper and then closes the store, on the promise
+    // that no purge outlives it. stop() used to wait for the scheduled loop
+    // only, so a sweep() somebody had called directly went on purging — into
+    // a store that was closing, or already closed.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    const slow = {
+      purge: async () => {
+        calls++;
+        await gate;
+        // A full batch: there is more to delete, were it to go on.
+        return Array.from({ length: FULL_BATCH }, (_, i) => `t${calls}-${i}`);
+      },
+    } as unknown as TaskStore;
+    const sweeper = new RetentionSweeper(slow, { olderThanMs: 0, intervalMs: 3_600_000 });
+
+    const sweep = sweeper.sweep(); // now inside its first purge
+    let stopped = false;
+    const stop = sweeper.stop().then(() => (stopped = true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopped, "stop() returned with a purge still in flight").toBe(false);
+
+    release();
+    await stop;
+    expect(await sweep).toBe(FULL_BATCH);
+    expect(calls).toBe(1);
   });
 
   it("still drains on demand after it has been stopped", async () => {

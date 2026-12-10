@@ -309,8 +309,10 @@ async def test_waits_about_half_a_minute_for_the_first_sweep(monkeypatch):
         await sweeper.stop()
         return naps[-1]
 
-    for _ in range(20):
-        assert 15_000 <= await first_nap() <= 45_000
+    drawn = [await first_nap() for _ in range(20)]
+    assert all(15_000 <= nap <= 45_000 for nap in drawn)
+    # Jittered: replicas booted together must not all sweep in one second.
+    assert len(set(drawn)) > 1
     # Never longer than the interval, and an explicit value is taken as given.
     assert await first_nap(interval_ms=20) == 20
     assert await first_nap(first_sweep_delay_ms=0) == 0
@@ -332,6 +334,36 @@ async def test_stops_promptly_after_an_on_demand_sweep():
     started_at = time.monotonic()
     await sweeper.stop()
     assert time.monotonic() - started_at < 1.0
+
+
+async def test_stop_waits_for_an_on_demand_sweep_and_cuts_it_short():
+    """close() stops the sweeper and then closes the store, on the promise
+    that no purge outlives it. stop() used to wait for the scheduled loop
+    only, so a sweep() somebody had called directly went on purging — into a
+    store that was closing, or already closed."""
+    release = asyncio.Event()
+    calls = 0
+
+    class _Slow:
+        async def purge(self, **_filters):
+            nonlocal calls
+            calls += 1
+            await release.wait()
+            # A full batch: there is more to delete, were it to go on.
+            return [f"t{calls}-{i}" for i in range(DEFAULT_LIMIT)]
+
+    sweeper = RetentionSweeper(_Slow(), Retention(older_than_ms=0, interval_ms=3_600_000))
+    sweep = asyncio.ensure_future(sweeper.sweep())
+    await asyncio.sleep(0)  # now inside its first purge
+    stop = asyncio.ensure_future(sweeper.stop())
+    await asyncio.sleep(0.02)
+    assert not stop.done(), "stop() returned with a purge still in flight"
+
+    release.set()
+    await asyncio.wait_for(stop, 2)
+    assert sweep.done()
+    assert sweep.result() == DEFAULT_LIMIT
+    assert calls == 1
 
 
 async def test_a_stopped_sweeper_still_drains_on_demand():
