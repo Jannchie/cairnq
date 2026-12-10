@@ -114,7 +114,7 @@ export async function pollWait(
       () => store.getStatus(taskId),
       () => store.get(taskId),
       (_ref, ms) => watch.wait(ms),
-      () => watch.live,
+      () => watch.live === true,
       taskId,
       null,
       opts,

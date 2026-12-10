@@ -16,6 +16,7 @@ import {
 } from "../src/index.js";
 import type { DoneWatch } from "../src/store/base.js";
 import { MAX_POLL_MS, PUSHED_MAX_POLL_MS } from "../src/wait.js";
+import { describeBackends } from "./backends.js";
 import { freshDbPath, succeedNext, waitFor } from "./helpers.js";
 
 // The naps a wait asks for when it starts at 100ms and grows 1.5x a beat.
@@ -153,43 +154,80 @@ describe("wait poll ceiling while the completion is pushed", () => {
 });
 
 describe("a Postgres watch says whether the push is live", () => {
-  /** An executor that connects, and listens the way `listen` says (or not at all). */
-  function executor(listen?: PgExecutor["listen"]): PgExecutor {
+  /**
+   * An executor that connects and, when `listens`, accepts a subscription.
+   * `delivers` is whether a notification sent through it reaches the listener —
+   * a pooler in transaction mode accepts the LISTEN and delivers nothing.
+   */
+  function pushing(opts: { listens?: boolean; delivers?: boolean; gate?: Promise<void> } = {}) {
+    const { listens = true, delivers = true, gate } = opts;
+    const state = { listened: 0, drop: (): void => {}, sent: [] as string[] };
+    let notify: ((channel: string, payload?: string) => void) | null = null;
     const session: PgSession = {
-      async query(text: string): Promise<Row[]> {
+      async query(text: string, values: unknown[] = []): Promise<Row[]> {
+        if (/pg_notify/.test(text)) {
+          const [channel, payload] = values as [string, string];
+          state.sent.push(payload);
+          if (delivers) notify?.(channel, payload);
+          return [];
+        }
         return /protocol_version/.test(text) && /select/i.test(text) ? [{ value: "1" }] : [];
       },
       async exec(): Promise<void> {},
     };
-    return {
+    const executor: PgExecutor = {
       query: session.query,
       exec: session.exec,
       tx: (fn) => fn(session),
-      listen,
+      listen: listens
+        ? async (_channels, onNotify, onClose) => {
+            state.listened++;
+            await gate;
+            notify = onNotify;
+            state.drop = onClose;
+            return () => {};
+          }
+        : undefined,
       async close(): Promise<void> {},
     };
+    return { executor, state };
   }
 
-  it("is live once LISTEN is up, and not before", async () => {
-    let open: (() => void) | null = null;
-    const store = new PostgresStore(
-      executor(async () => {
-        await new Promise<void>((resolve) => (open = resolve));
-        return () => {};
-      }),
-    );
+  it("is live once the listener has handed back a notification sent to it, and not before", async () => {
+    let open!: () => void;
+    const { executor, state } = pushing({ gate: new Promise<void>((resolve) => (open = resolve)) });
+    const store = new PostgresStore(executor);
     await store.connect();
     const watch = store.taskDoneWatch("t1");
-    await waitFor(() => open !== null);
+    await waitFor(() => state.listened === 1);
     expect(watch.live).toBe(false); // still connecting
-    open!();
-    await waitFor(() => watch.live);
+    open();
+    await waitFor(() => watch.live === true);
+    expect(watch.live).toBe(true);
+    // The proof went out through the executor, not on the listener's connection.
+    expect(state.sent).toHaveLength(1);
+    watch.close();
+    await store.close();
+  });
+
+  it("is never live behind a listener that accepts the subscription and delivers nothing", async () => {
+    // LISTEN succeeding is not the push working. Trusted on that alone, every
+    // wait by id behind such a pooler would be up to 5s late instead of 500ms.
+    const { executor, state } = pushing({ delivers: false });
+    const store = new PostgresStore(executor);
+    await store.connect();
+    const watch = store.taskDoneWatch("t1");
+    await waitFor(() => state.sent.length === 1);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(state.sent).toHaveLength(1);
+    expect(watch.live).toBe(false);
     watch.close();
     await store.close();
   });
 
   it("is never live on an executor that cannot listen", async () => {
-    const store = new PostgresStore(executor());
+    const { executor } = pushing({ listens: false });
+    const store = new PostgresStore(executor);
     await store.connect();
     const watch = store.taskDoneWatch("t1");
     await new Promise((r) => setTimeout(r, 20));
@@ -199,23 +237,19 @@ describe("a Postgres watch says whether the push is live", () => {
   });
 
   it("stops being live when the listener drops, and re-reads once it is back", async () => {
-    let drop: (() => void) | null = null;
-    let listens = 0;
-    const store = new PostgresStore(
-      executor(async (_channels, _onNotify, onClose) => {
-        listens++;
-        drop = onClose;
-        return () => {};
-      }),
-    );
+    const { executor, state } = pushing();
+    const store = new PostgresStore(executor);
     await store.connect();
     const watch = store.taskDoneWatch("t1");
-    await waitFor(() => watch.live);
+    await waitFor(() => watch.live === true);
+    expect(watch.live).toBe(true);
 
-    drop!();
+    state.drop();
     expect(watch.live).toBe(false); // and asking starts the reconnect
-    await waitFor(() => watch.live);
-    expect(listens).toBe(2);
+    await waitFor(() => watch.live === true);
+    expect(watch.live).toBe(true);
+    expect(state.listened).toBe(2);
+    expect(state.sent).toHaveLength(2); // a new listener proves itself again
 
     // Whatever finished while nothing was listening notified nobody. The first
     // wait after the gap must not sleep on the reconnected listener's word.
@@ -224,5 +258,25 @@ describe("a Postgres watch says whether the push is live", () => {
     expect(Date.now() - started).toBeLessThan(1_000);
     watch.close();
     await store.close();
+  });
+
+  it("reads a watch that does not say whether it is pushed as one that is not", () => {
+    // `live` is optional so that a store written before it existed still
+    // satisfies the interface.
+    const silent: DoneWatch = { wait: async () => {}, close: () => {} };
+    expect(silent.live === true).toBe(false);
+  });
+});
+
+describeBackends("a real store says whether it pushes", (backend) => {
+  it("is live on Postgres once the listener proved itself, and never on SQLite", async () => {
+    // The one part a fake executor cannot stand in for: that a notification
+    // sent from the pool does come back on the listener's own connection.
+    const client = await backend.client();
+    const watch = client.store.taskDoneWatch("no-such-task");
+    const pushes = backend.name === "postgres";
+    await waitFor(() => watch.live === true, pushes ? 5_000 : 50);
+    expect(watch.live === true).toBe(pushes);
+    watch.close();
   });
 });

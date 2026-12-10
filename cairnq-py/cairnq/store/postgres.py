@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from collections.abc import AsyncIterator
 from functools import lru_cache
 from typing import Any
@@ -96,7 +97,7 @@ class _PushedDoneWatch(DoneWatch):
     def live(self) -> bool:
         # Asking also restarts a dropped listener, so a long wait that went back
         # to the tighter schedule returns to this one when the push does.
-        return self._pg._listener_ready()
+        return self._pg._listener_ready() and self._pg._push_proven
 
 
 class PostgresStore(TaskStore):
@@ -129,6 +130,15 @@ class PostgresStore(TaskStore):
         # store to the base class's plain polling.
         self._listener: Any = None
         self._listener_connecting: asyncio.Task | None = None
+        # Whether the current listener has shown that it delivers — see
+        # _prove_push. A subscription that was accepted is not one that
+        # works: a pooler in transaction mode takes the LISTEN and hands the
+        # notifications to nobody. Wakes do not wait for this (a wake that
+        # never comes costs one poll), but `wait` trusts a live push with a
+        # ten times longer nap, and that it does only on proof.
+        self._push_proven = False
+        # The payload the proof in flight is waiting to hear back.
+        self._push_probe: str | None = None
         # LISTEN is off for good: the store was closed, or the server accepted
         # a connection but refused LISTEN (e.g. a transaction-mode pooler) —
         # deterministic, so retrying would fail the same way every time.
@@ -318,6 +328,8 @@ class PostgresStore(TaskStore):
         self._generation += 1  # disown any connect still in flight
         self._listener_unavailable = True  # no revival after close
         stop, self._listener = self._listener, None
+        self._push_proven = False
+        self._push_probe = None
         if stop is not None:
             with contextlib.suppress(Exception):
                 stop()
@@ -448,10 +460,33 @@ class PostgresStore(TaskStore):
                 return
             self._listener = stop
             self._listener_backoff_ms = LISTENER_RETRY_MS
+            await self._prove_push(executor)
         finally:
             self._listener_connecting = None
 
+    async def _prove_push(self, executor: PgExecutor) -> None:
+        """Have the new listener show that it delivers: send a notification
+        through the executor — another connection — and count the push as
+        proven once the listener hands that payload back. Sent from the
+        listener's own connection it would prove nothing, since a pooler
+        returns a session's own notifications along with the reply.
+
+        There is no timeout to tune. A proof that never arrives leaves the
+        push unproven for the life of this listener, and `wait` on the
+        schedule it has without a push. Other stores on the channel see a
+        payload that names no task of theirs and ignore it."""
+        probe = f"probe:{uuid.uuid4()}"
+        self._push_proven = False
+        self._push_probe = probe
+        # Unproven is the safe side: the tighter schedule stays.
+        with contextlib.suppress(Exception):
+            await executor.query("select pg_notify($1, $2)", [DONE_CHANNEL, probe])
+
     def _on_notification(self, channel: str, payload: str | None) -> None:
+        if channel == DONE_CHANNEL and payload and payload == self._push_probe:
+            self._push_probe = None
+            self._push_proven = self._listener is not None
+            return
         if channel == QUEUED_CHANNEL and payload:
             # Buffered only for a queue someone waits on — see _wakeable_queues.
             if payload in self._wakeable_queues:
@@ -466,6 +501,8 @@ class PostgresStore(TaskStore):
     def _on_listener_lost(self) -> None:
         # A dropped listener degrades to polling; the next wake call reconnects.
         self._listener = None
+        self._push_proven = False
+        self._push_probe = None
         # Whatever finishes while nothing is listening notifies nobody. A watch
         # may find the listener reconnected by its next wait and trust it with a
         # long nap, so each one is marked: that wait returns at once and the

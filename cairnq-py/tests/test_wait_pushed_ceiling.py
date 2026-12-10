@@ -148,35 +148,79 @@ async def test_reports_no_push_from_a_store_that_has_none(client):
 # ------------------------------------------------- the Postgres watch's verdict
 
 
-def _store(listen=None):
-    """A PostgresStore whose executor listens the way `listen` says, or not at
-    all. The listener policy runs off the provided executor, so none of this
-    needs a Postgres."""
+class _Pushing(FakeExecutor):
+    """An executor that accepts a subscription when `listens`. `delivers` is
+    whether a notification sent through it reaches the listener — a pooler in
+    transaction mode accepts the LISTEN and delivers nothing."""
+
+    def __init__(self, *, listens: bool = True, delivers: bool = True, gate=None):
+        super().__init__(listen=self._listen if listens else None)
+        self.delivers = delivers
+        self.gate = gate
+        self.listened = 0
+        self.sent: list[str] = []
+        self.drop = lambda: None
+        self._notify = None
+
+    async def _listen(self, _channels, on_notify, on_close):
+        self.listened += 1
+        if self.gate is not None:
+            await self.gate.wait()
+        self._notify = on_notify
+        self.drop = on_close
+        return lambda: None
+
+    async def query(self, text: str, values=()) -> list:
+        if "pg_notify" in text:
+            channel, payload = values
+            self.sent.append(payload)
+            if self.delivers and self._notify is not None:
+                self._notify(channel, payload)
+            return []
+        return await super().query(text, values)
+
+
+def _store(executor):
+    """A PostgresStore over `executor`. The listener policy runs off the provided
+    executor, so none of this needs a Postgres."""
     pytest.importorskip("asyncpg")
     from cairnq.store.postgres import PostgresStore
 
-    return PostgresStore(FakeExecutor(listen=listen))
+    return PostgresStore(executor)
 
 
-async def test_a_postgres_watch_is_live_once_listen_is_up_and_not_before():
+async def test_a_postgres_watch_is_live_once_its_listener_handed_back_a_notification():
     gate = asyncio.Event()
-
-    async def listen(_channels, _on_notify, _on_close):
-        await gate.wait()
-        return lambda: None
-
-    store = _store(listen)
+    executor = _Pushing(gate=gate)
+    store = _store(executor)
     watch = store.task_done_watch("t1")
-    await asyncio.sleep(0.01)
+    await wait_for(lambda: executor.listened == 1)
     assert watch.live is False  # still connecting
     gate.set()
     await wait_for(lambda: watch.live)
+    assert watch.live is True
+    # The proof went out through the executor, not on the listener's connection.
+    assert len(executor.sent) == 1
+    watch.close()
+    await store.close()
+
+
+async def test_a_postgres_watch_is_never_live_behind_a_listener_that_delivers_nothing():
+    """LISTEN succeeding is not the push working. Trusted on that alone, every
+    wait by id behind such a pooler would be up to 5s late instead of 500ms."""
+    executor = _Pushing(delivers=False)
+    store = _store(executor)
+    watch = store.task_done_watch("t1")
+    await wait_for(lambda: len(executor.sent) == 1)
+    await asyncio.sleep(0.02)
+    assert len(executor.sent) == 1
+    assert watch.live is False
     watch.close()
     await store.close()
 
 
 async def test_a_postgres_watch_is_never_live_on_an_executor_that_cannot_listen():
-    store = _store()
+    store = _store(_Pushing(listens=False))
     watch = store.task_done_watch("t1")
     await asyncio.sleep(0.02)
     assert watch.live is False
@@ -185,23 +229,18 @@ async def test_a_postgres_watch_is_never_live_on_an_executor_that_cannot_listen(
 
 
 async def test_a_postgres_watch_stops_being_live_on_a_drop_and_rereads_once_it_is_back():
-    dropped: list = []
-    listens = 0
-
-    async def listen(_channels, _on_notify, on_close):
-        nonlocal listens
-        listens += 1
-        dropped.append(on_close)
-        return lambda: None
-
-    store = _store(listen)
+    executor = _Pushing()
+    store = _store(executor)
     watch = store.task_done_watch("t1")
     await wait_for(lambda: watch.live)
+    assert watch.live is True
 
-    dropped[-1]()
+    executor.drop()
     assert watch.live is False  # and asking starts the reconnect
     await wait_for(lambda: watch.live)
-    assert listens == 2
+    assert watch.live is True
+    assert executor.listened == 2
+    assert len(executor.sent) == 2  # a new listener proves itself again
 
     # Whatever finished while nothing was listening notified nobody. The first
     # wait after the gap must not sleep on the reconnected listener's word.
@@ -210,3 +249,39 @@ async def test_a_postgres_watch_stops_being_live_on_a_drop_and_rereads_once_it_i
     assert time.monotonic() - started < 1
     watch.close()
     await store.close()
+
+
+async def test_a_watch_that_does_not_say_whether_it_is_pushed_reads_as_not_pushed(client):
+    """A store written before `live` existed hands back a watch without it. The
+    wait must run on the unpushed schedule rather than fail on the attribute."""
+    naps: list[int] = []
+
+    class Silent:
+        async def wait(self, timeout_ms: int) -> None:
+            naps.append(timeout_ms)
+            if len(naps) == len(UNPUSHED):
+                await succeed_next(client)
+            assert len(naps) <= len(UNPUSHED) + 3, "the wait outlived its task"
+
+        def close(self) -> None:
+            pass
+
+    store = client.store
+    real_watch = store.task_done_watch
+    store.task_done_watch = lambda task_id: Silent()
+    try:
+        await wait_by_id(client)()
+    finally:
+        store.task_done_watch = real_watch
+    assert naps == UNPUSHED
+
+
+async def test_a_real_store_is_live_on_postgres_once_proven_and_never_on_sqlite(backend):
+    """The one part a fake executor cannot stand in for: that a notification
+    sent from the pool does come back on the listener's own connection."""
+    client = await backend.client()
+    watch = client.store.task_done_watch("no-such-task")
+    pushes = backend.name == "postgres"
+    await wait_for(lambda: watch.live, timeout_s=5.0 if pushes else 0.05)
+    assert watch.live is pushes
+    watch.close()

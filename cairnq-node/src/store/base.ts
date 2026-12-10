@@ -172,8 +172,9 @@ export interface DoneWatch {
   close(): void;
   /** Whether a push channel is delivering this task's completion right now.
    * `wait` backs off further between reads while it is, so say `true` only
-   * when a completion will cut `wait` short. */
-  readonly live: boolean;
+   * when a completion will cut `wait` short. Optional: a watch that does not
+   * say is one that is not pushed. */
+  readonly live?: boolean;
 }
 
 /** The queue a submit lands on when it names none. Owned here, where the

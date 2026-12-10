@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { SchemaMismatch } from "../errors.js";
 import { loadMigrations, loadStatements } from "../sql.js";
 import {
@@ -118,6 +120,17 @@ export class PostgresStore extends TaskStore {
   private listenerRetryAt = 0;
   private listenerBackoffMs = LISTENER_RETRY_MS;
   // NB: these three are re-armed together by resetListenerState().
+  /**
+   * Whether the current listener has shown that it delivers — see provePush.
+   * A subscription that was accepted is not one that works: a pooler in
+   * transaction mode takes the LISTEN and hands the notifications to nobody.
+   * Wakes do not wait for this (a wake that never comes costs one poll), but
+   * `wait` trusts a live push with a ten times longer nap, and that it does
+   * only on proof.
+   */
+  private pushProven = false;
+  /** The payload the proof in flight is waiting to hear back. */
+  private pushProbe: string | null = null;
   /** Queues notified while nobody was waiting; consumed by the next claimWake
    * so a wake that lands between polls is not lost. */
   private readonly pendingQueues = new Set<string>();
@@ -400,12 +413,12 @@ export class PostgresStore extends TaskStore {
     if (!set) this.waiters.set(key, (set = new Set()));
     const peers = set;
     peers.add(mark);
-    const listening = () => this.listenerReady();
+    const delivering = () => this.listenerReady() && this.pushProven;
     return {
       // Asking also restarts a dropped listener, so a long wait that went back
       // to the tighter schedule returns to this one when the push does.
       get live() {
-        return listening();
+        return delivering();
       },
       wait: async (timeoutMs) => {
         // Without a live listener nothing was pushed, and a mark left by the
@@ -489,6 +502,7 @@ export class PostgresStore extends TaskStore {
       }
       this.listener = stop;
       this.listenerBackoffMs = LISTENER_RETRY_MS;
+      await this.provePush(executor);
     } catch {
       // Anything unexpected (e.g. `pg` failed to load): off for good rather
       // than a retry loop that cannot succeed.
@@ -498,7 +512,35 @@ export class PostgresStore extends TaskStore {
     }
   }
 
+  /**
+   * Have the new listener show that it delivers: send a notification through
+   * the executor — another connection — and count the push as proven once the
+   * listener hands that payload back. Sent from the listener's own connection
+   * it would prove nothing, since a pooler returns a session's own
+   * notifications along with the reply.
+   *
+   * There is no timeout to tune. A proof that never arrives leaves the push
+   * unproven for the life of this listener, and `wait` on the schedule it has
+   * without a push. Other stores on the channel see a payload that names no
+   * task of theirs and ignore it.
+   */
+  private async provePush(executor: PgExecutor): Promise<void> {
+    const probe = `probe:${randomUUID()}`;
+    this.pushProven = false;
+    this.pushProbe = probe;
+    try {
+      await executor.query("select pg_notify($1, $2)", [DONE_CHANNEL, probe]);
+    } catch {
+      // Unproven is the safe side: the tighter schedule stays.
+    }
+  }
+
   private onNotification(channel: string, payload: string | undefined): void {
+    if (channel === DONE_CHANNEL && payload != null && payload === this.pushProbe) {
+      this.pushProbe = null;
+      this.pushProven = this.listener !== null;
+      return;
+    }
     let key: string;
     if (channel === QUEUED_CHANNEL && payload) {
       // Buffered only for a queue someone waits on — see wakeableQueues.
@@ -517,6 +559,8 @@ export class PostgresStore extends TaskStore {
   private dropListener(): void {
     const stop = this.listener;
     this.listener = null;
+    this.pushProven = false;
+    this.pushProbe = null;
     stop?.();
     // Release everyone promptly; their fallback poll takes over.
     for (const set of [...this.waiters.values()]) for (const w of [...set]) w();

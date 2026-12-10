@@ -125,7 +125,9 @@ async def poll_wait(
             lambda: store.get_status(task_id),
             lambda: store.get(task_id),
             wake,
-            lambda: watch.live,
+            # A watch from a store written before `live` existed does not say;
+            # that reads as not pushed.
+            lambda: getattr(watch, "live", False) is True,
             task_id,
             None,
             timeout_ms=timeout_ms,

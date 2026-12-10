@@ -220,7 +220,7 @@ operational.
   high-throughput MQ.
 - **Postgres:** multi-host, claims with `FOR UPDATE SKIP LOCKED`, and LISTEN/NOTIFY
   wakes idle workers plus `wait`/`call` the moment a task is queued or finishes
-  (polling stays as the fallback; while the push is up, `wait`/`call` on a task
+  (polling stays as the fallback; while the push is shown to deliver, `wait`/`call` on a task
   id back it off to 5s instead of 500ms unless `maxPollMs` / `max_poll_ms` is given). Needs the optional driver (`cairnq[postgres]` / `pg`).
 - **Portability:** Postgres `jsonb` rejects NUL (`\u0000`) inside strings, SQLite
   accepts it — keep NUL out of payloads meant to run on both.

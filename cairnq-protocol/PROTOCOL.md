@@ -541,6 +541,15 @@ reporting it — so its default ceiling rises from 500ms to 5s, which is then th
 most such a wait can be late by, for a tenth of the reads. The watch reports
 whether it is covered (`live`), and the longer nap is taken only on that word:
 
+- **Live means shown to deliver, not subscribed.** A LISTEN that was accepted
+  proves nothing: a pooler in transaction mode takes it and hands the
+  notifications to nobody, and every wait would then be up to 5s late instead
+  of 500ms. Each new listener is therefore sent one notification on
+  `cairnq_done` from another connection, with a payload of the form
+  `probe:<uuid>`, and the push counts as live once the listener has handed it
+  back. One that never does stays on the 500ms ceiling for its lifetime. A
+  store ignores a `cairnq_done` payload that names no task it is waiting on,
+  which is what another store's probe is.
 - A ceiling the caller names is used as is, pushed or not.
 - The listener must have been up before the status read as well as after it: one
   that came up mid-read may have missed the completion the read did not see
