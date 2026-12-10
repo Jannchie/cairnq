@@ -532,7 +532,10 @@ time the loop starts waiting. So `wait` subscribes before it reads —
 when the notification arrived since the previous wait returned — and a
 completion that lands mid-read costs one extra read instead of one poll
 interval. A wait that follows a key learns the id from a read, so the read that
-resolves the key (or finds it repointed) is repeated once with the watch open.
+resolves the key (or finds it repointed) is repeated once with the watch open —
+on every store, SQLite included, where it is one extra status read per wait.
+A watch opened before the LISTEN subscription is up is marked when it comes up,
+so its next wait returns at once: what finished in between notified nobody.
 
 Retries carry **exponential backoff with equal jitter**: the window is
 `min(cap, base * 2^(attempt-1))` and a failed attempt is requeued uniformly in

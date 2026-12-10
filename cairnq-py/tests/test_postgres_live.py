@@ -165,8 +165,10 @@ async def test_notify_wakes_worker_and_waiter_beating_the_poll_floor(pg_client):
 # waiting. A task that finishes during that round trip has sent its one
 # notification before the loop gets round to listening, and the loop used to
 # sleep a whole interval on a task that was already done. The stub finishes the
-# task inside the first probe and hands back the stale answer, which is that race
-# with the timing pinned.
+# task inside a probe and hands back the stale answer, which is that race with
+# the timing pinned. By id that is the first probe. By key it is the second: the
+# first only tells the wait which task to watch, and is repeated in any case, so
+# a completion inside it would prove nothing about the watch.
 @pytest.mark.parametrize("mode", ["id", "key"])
 async def test_keeps_a_completion_that_lands_while_wait_reads_the_status(pg_client, mode):
     store = pg_client.store
@@ -176,13 +178,13 @@ async def test_keeps_a_completion_that_lands_while_wait_reads_the_status(pg_clie
 
     probe = "get_status" if mode == "id" else "get_status_by_key"
     real_probe = getattr(store, probe)
-    finished = False
+    probes = 0
 
     async def stale_probe(subject):
-        nonlocal finished
+        nonlocal probes
         ref = await real_probe(subject)
-        if not finished:
-            finished = True
+        probes += 1
+        if probes == (1 if mode == "id" else 2):
             await store.complete(task_id=t.id, worker_id="w1", result={"ok": True})
             await asyncio.sleep(0.2)  # the notification arrives; nobody is waiting
         return ref
