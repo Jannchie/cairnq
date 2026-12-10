@@ -92,6 +92,44 @@ async def test_the_unit_is_kept_while_a_cancelled_async_handler_unwinds(client, 
     assert state["peak"] == 1, f"gpu capacity is 1 but {state['peak']} threads held it at once"
 
 
+async def test_the_unit_is_kept_while_a_coroutine_a_sync_handler_returned_unwinds(client, db_path):
+    """A handler wrapped by a decorator written as a plain function is a sync
+    callable that returns a coroutine: the thread it is called on comes back
+    at once, and everything the handler does happens after that, on the
+    loop. Its unit is held until that has ended, not until the thread has."""
+    worker = Worker.sqlite(
+        db_path, poll_interval_ms=10, concurrency=4, max_run_ms=60, resources={"gpu": 1}
+    )
+    state = {"live": 0, "peak": 0}
+
+    async def render(ctx):
+        state["live"] += 1
+        state["peak"] = max(state["peak"], state["live"])
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # Still on the GPU while it winds down, as a handler waiting for
+            # its own thread would be.
+            await asyncio.sleep(0.25)
+            state["live"] -= 1
+
+    def plain_wrapper(ctx):  # not a coroutine function: dispatched to a thread
+        return render(ctx)
+
+    worker.task("render", resource="gpu")(plain_wrapper)
+
+    ids = [(await client.submit("render", {}, max_attempts=1)).id for _ in range(3)]
+    async with worker.background():
+        await wait_for(lambda: all_terminal(client, ids), timeout_s=5.0)
+
+        async def idle() -> bool:
+            return state["live"] == 0
+
+        await wait_for(idle, timeout_s=5.0)
+
+    assert state["peak"] == 1, f"gpu capacity is 1 but {state['peak']} handlers held it at once"
+
+
 async def test_the_concurrency_slot_comes_back_without_waiting_for_the_thread(client, db_path):
     worker = Worker.sqlite(
         db_path, poll_interval_ms=10, concurrency=1, max_run_ms=60, resources={"gpu": 1}

@@ -154,6 +154,11 @@ class _HandlerWatch:
         self._entered = False
         self._ended = False
         self._waiting: list[Callable[[], None]] = []
+        # A sync handler that returned an awaitable: the rest of it, which
+        # `_call` awaits on the loop, and whether that has begun.
+        self._rest: list[Any] = []
+        self._rest_begun = False
+        self._call_over = False
         fn = reg.fn
 
         if reg.is_async:
@@ -172,12 +177,48 @@ class _HandlerWatch:
                 # is posted to the loop, which owns everything it touches.
                 self._entered = True
                 try:
-                    return fn(*args)
-                finally:
-                    with contextlib.suppress(RuntimeError):  # loop already closed
-                        self._loop.call_soon_threadsafe(self._finish)
+                    result = fn(*args)
+                except BaseException:
+                    self._post(self._finish)
+                    raise
+                if not inspect.isawaitable(result):
+                    self._post(self._finish)
+                    return result
+                # Not over yet: a sync callable may hand back an awaitable (a
+                # decorator written as a plain function around an async
+                # handler), and `_call` awaits that on the loop. The handler
+                # has ended when *that* has. Posted before this returns, so
+                # the loop knows of the rest before `_call` can reach it.
+                rest = self._awaited(result)
+                self._rest = [rest, result]
+                self._post(self._rest_returned)
+                return rest
 
         self.reg = _Registration(watched, reg.wants_payload, reg.is_async, reg.batch, reg.resource)
+
+    def _post(self, callback: Callable[[], None]) -> None:
+        with contextlib.suppress(RuntimeError):  # loop already closed
+            self._loop.call_soon_threadsafe(callback)
+
+    async def _awaited(self, rest: Awaitable[Any]) -> Any:
+        self._rest_begun = True
+        try:
+            return await rest
+        finally:
+            self._finish()
+
+    def _rest_returned(self) -> None:
+        # The thread came back with more to run. If the call was abandoned
+        # while it was out, nothing is left to await that: it never runs.
+        if self._call_over:
+            self._drop_rest()
+
+    def _drop_rest(self) -> None:
+        for pending in self._rest:
+            close = getattr(pending, "close", None)
+            if close is not None:
+                close()  # never started, so this only spares the warning
+        self._finish()
 
     def _finish(self) -> None:
         self._ended = True
@@ -186,10 +227,15 @@ class _HandlerWatch:
             callback()
 
     def when_ended(self, callback: Callable[[], None]) -> None:
+        """Called once the call is over, which is what makes an awaitable the
+        thread returned but nobody began awaiting one that never will be."""
+        self._call_over = True
         if self._ended or not self._entered:
             callback()
-        else:
-            self._waiting.append(callback)
+            return
+        self._waiting.append(callback)
+        if self._rest and not self._rest_begun:
+            self._drop_rest()
 
 
 @dataclass(frozen=True)
