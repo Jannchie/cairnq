@@ -227,10 +227,16 @@ async def test_a_released_task_with_a_cancel_requested_ends_canceled(backend):
     assert (await client.get(task.id)).status == "canceled"
 
 
-async def test_a_task_claimed_as_the_grace_ends_is_released_unstarted(backend):
+@pytest.mark.parametrize("dispatched_calls_get_to_run", [False, True])
+async def test_a_task_claimed_as_the_grace_ends_is_released_unstarted(
+    backend, dispatched_calls_get_to_run
+):
     # The stop lands while the claim is in flight and its grace period is
     # already over when the claim returns. The task was claimed, so it has
     # to be given back — and its handler must not run for a task that is.
+    # Twice: with the worker abandoning the calls before they have run at
+    # all, and with the loop turning first, as it does when anything is
+    # awaited between the last claim and the wait for the calls.
     client = await backend.client()
     worker = backend.worker(poll_interval_ms=20, lease_ms=60_000)
     started: list[str] = []
@@ -249,6 +255,15 @@ async def test_a_task_claimed_as_the_grace_ends_is_released_unstarted(backend):
         return claimed
 
     worker._store.claim_session = claim_then_stop
+    if dispatched_calls_get_to_run:
+        drain = worker._drain
+
+        async def drain_after_a_turn(running):
+            for _ in range(3):
+                await asyncio.sleep(0)
+            await drain(running)
+
+        worker._drain = drain_after_a_turn
     ids = [(await client.submit("job", {}, max_attempts=1)).id for _ in range(2)]
     await asyncio.wait_for(worker.run(concurrency=2), 5)
 
@@ -258,6 +273,34 @@ async def test_a_task_claimed_as_the_grace_ends_is_released_unstarted(backend):
         assert task.status == "queued"
         assert task.attempt == 0
         assert task.worker_id is None
+
+
+async def test_cancelling_the_run_still_reaches_its_handlers(backend):
+    # Waiting for the calls with a grace period in mind must not change what
+    # cancelling the worker does: the first cancel ends the loop and waits,
+    # the second reaches the handlers, and run() returns once they are done.
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, lease_ms=60_000)
+    started = asyncio.Event()
+    ended = asyncio.Event()
+
+    @worker.task("job")
+    async def job(ctx):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.set()
+
+    await client.submit("job", {})
+    run = asyncio.ensure_future(worker.run())
+    await asyncio.wait_for(started.wait(), 5)
+    run.cancel()
+    await asyncio.sleep(0.05)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, 5)
+    await asyncio.wait_for(ended.wait(), 2)
 
 
 async def test_a_stopped_worker_refuses_to_run_again(backend):

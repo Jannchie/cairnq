@@ -687,6 +687,16 @@ class Worker:
                 done, _ = await asyncio.wait(
                     {*pending, changed}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
                 )
+            except asyncio.CancelledError:
+                # The run itself was cancelled while it waited. That has
+                # always reached the handlers, and run() has always
+                # returned only once they were done with it: whoever
+                # cancels a worker closes its store next. `asyncio.wait`
+                # passes neither on by itself.
+                for call in pending:
+                    call.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise
             finally:
                 changed.cancel()
             pending -= done
@@ -815,6 +825,20 @@ class Worker:
         """
         ctxs = [self._context(t) for t in tasks]
         self._track(ctxs)
+        if (
+            self._grace_deadline is not None
+            and self._loop is not None
+            and self._loop.time() >= self._grace_deadline
+        ):
+            # Claimed by a poll still in flight when the stop's grace period
+            # ended, and started before the worker got to abandoning it. The
+            # handler must not run for a task that is being given back. The
+            # contexts are tracked, so the abandonment releases them as well
+            # if it gets there first; the second release finds nothing to do.
+            for ctx in ctxs:
+                ctx._mark_lease_lost()
+            await self._settle_each(ctxs, self._safe_release)
+            return
         batched = reg.batch is not None
         if batched:
             args: tuple[Any, ...] = (ctxs,)
