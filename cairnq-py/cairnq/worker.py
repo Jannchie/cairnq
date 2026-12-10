@@ -355,6 +355,10 @@ class Worker:
         # The contexts of each call in flight, by the asyncio task running it —
         # what a stop whose grace ran out has to release.
         self._live: dict[asyncio.Task, list[TaskContext]] = {}
+        # Calls dispatched whose coroutine has not taken its first step, so
+        # `_live` does not know them yet. A stop whose grace period is
+        # already over must give their tasks back too: see `_abandon`.
+        self._unstarted: dict[asyncio.Task, list[Task]] = {}
         # Which names draw together, what each draw spends, and whose turn it is.
         # Capacities are the declared resources: ceilings several names may draw
         # from, which is what expresses "these handlers share one GPU" without
@@ -508,7 +512,10 @@ class Worker:
         handler is treated as one that hit `max_run_ms`: an async handler is
         cancelled, `ctx.lost_lease` turns true and its writes raise LostLease. A
         sync handler's thread cannot be interrupted and runs to its end, so it
-        should watch `ctx.stopping`. `grace_ms=0` releases everything at once.
+        should watch `ctx.stopping` — its task is released on time, but the
+        process itself (`serve()`, `asyncio.run`) exits only once that thread
+        returns. `grace_ms=0` releases everything at once, including a task
+        claimed by a poll that was still in flight: its handler never starts.
 
         Calling it again can only shorten the wait, never extend it. A stopped
         worker does not run again."""
@@ -651,6 +658,8 @@ class Worker:
                             else self._run_call(reg, group)
                         )
                         fut = asyncio.create_task(coro)
+                        if reg is not None:
+                            self._unstarted[fut] = group
                         running.add(fut)
                         fut.add_done_callback(settled)
         finally:
@@ -689,8 +698,18 @@ class Worker:
 
         Lease-lost first, so nothing the handler does from here on is recorded;
         then the release; and only then the cancellation, so that a handler
-        cannot be interrupted while its task still reads as this worker's."""
+        cannot be interrupted while its task still reads as this worker's.
+
+        A call that was dispatched but has not started yet — the claim that
+        produced it returned after the grace period was already over — has
+        no contexts to find. It is cancelled first, which keeps its handler
+        from ever starting, and its tasks are released like the others."""
         ctxs = [ctx for call in calls for ctx in self._live.get(call, [])]
+        for call in calls:
+            tasks = self._unstarted.pop(call, None)
+            if tasks is not None:
+                call.cancel()
+                ctxs.extend(self._context(task) for task in tasks)
         for ctx in ctxs:
             ctx._mark_lease_lost()
         await self._settle_each(ctxs, self._safe_release)
@@ -707,6 +726,7 @@ class Worker:
         call = asyncio.current_task()
         if call is None:
             return
+        self._unstarted.pop(call, None)
         self._live[call] = ctxs
         call.add_done_callback(lambda done: self._live.pop(done, None))
 

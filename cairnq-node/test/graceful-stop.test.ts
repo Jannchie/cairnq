@@ -198,6 +198,47 @@ describeBackends("graceful stop", (backend) => {
     expect((await client.get(task.id))!.status).toBe("canceled");
   });
 
+  it("releases a task claimed as the grace ends without starting its handler", async () => {
+    // The stop lands while the claim is in flight and its grace period is
+    // already over when the claim returns. The task was claimed, so it has
+    // to be given back — and its handler must not run for a task that is.
+    const worker = backend.worker({ pollIntervalMs: 20, leaseMs: 60_000, concurrency: 2 });
+    const started: string[] = [];
+    worker.task("job", async (ctx) => {
+      started.push(ctx.taskId);
+      await new Promise(() => {});
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const store = (worker as any).store;
+    const claim = store.claimSession.bind(store);
+    store.claimSession = async (...args: unknown[]) => {
+      const drawn = await claim(...args);
+      if (drawn.length) {
+        worker.stop({ graceMs: 0 });
+        // The grace timer is a macrotask; let it fire before the claim returns.
+        await sleep(5);
+      }
+      return drawn;
+    };
+
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) ids.push((await client.submit("job", {}, { maxAttempts: 1 })).id);
+    await worker.run();
+
+    expect(started).toEqual([]);
+    for (const id of ids) {
+      const task = (await client.get(id))!;
+      expect(task.status).toBe("queued");
+      expect(task.attempt).toBe(0);
+      expect(task.worker_id).toBeNull();
+    }
+  });
+
+  it("rejects a negative stop grace period", () => {
+    expect(() => backend.worker({ stopGraceMs: -1 })).toThrow(/stopGraceMs/);
+  });
+
   it("refuses to run again once stopped", async () => {
     const worker = backend.worker({ pollIntervalMs: 20 });
     worker.task("job", async () => ({}));

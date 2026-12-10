@@ -322,6 +322,9 @@ export class Worker {
     if (opts.maxRunMs != null && opts.maxRunMs <= 0) {
       throw new Error(`maxRunMs must be > 0, got ${opts.maxRunMs}`);
     }
+    if (opts.stopGraceMs != null && !(opts.stopGraceMs >= 0)) {
+      throw new Error(`stopGraceMs must be >= 0, got ${opts.stopGraceMs}`);
+    }
     for (const [resource, capacity] of Object.entries(opts.resources ?? {})) {
       if (!Number.isInteger(capacity) || capacity < 1) {
         throw new Error(
@@ -903,6 +906,13 @@ export class Worker {
    * lease recovery is NOT involved, so redelivery is immediate.
    */
   private async attempt(invoke: () => unknown, ctxs: TaskContext[]): Promise<unknown> {
+    // A claim that returned after the grace period was already over: the
+    // handler is not started at all, so no part of it runs for a task that
+    // is about to be given back.
+    if (this.graceOver) {
+      for (const ctx of ctxs) ctx.markLeaseLost();
+      return RELEASED;
+    }
     const maxRunMs = this.opts.maxRunMs;
     // As a real promise: the race needs one (a handler may return a plain
     // value), and the abandoning paths .catch() it.
