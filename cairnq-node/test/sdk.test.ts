@@ -14,6 +14,7 @@ import {
   TaskTimeout,
   Worker,
 } from "../src/index.js";
+import { waitFor } from "./helpers.js";
 
 let dbPath: string;
 let client: CairnQ;
@@ -194,6 +195,35 @@ describe("client/worker", () => {
     expect(seen).toEqual([
       [1, 2],
       [2, 2],
+    ]);
+  });
+
+  it("runs an attempt past maxAttempts as the last one", async () => {
+    // A task retried by hand keeps its attempt count, so the attempt it runs
+    // as is past maxAttempts. That is why "is this the last one" is `>=`:
+    // read as `===` it would say no, and the failure is final all the same.
+    const worker = Worker.sqlite(dbPath, {
+      queues: ["default"],
+      pollIntervalMs: 20,
+      retryBackoffMs: 0,
+    });
+    const seen: Array<[number, number]> = [];
+    worker.task("flaky", async (ctx) => {
+      seen.push([ctx.attempt, ctx.maxAttempts]);
+      throw new Error("boom");
+    });
+    const failed = async (id: string) => (await client.get(id))?.status === "failed";
+
+    const task = await client.submit("flaky", {}, { maxAttempts: 1 });
+    await worker.background(async () => {
+      await waitFor(() => failed(task.id), 5_000);
+      expect((await client.retry(task.id))?.status).toBe("queued");
+      await waitFor(() => failed(task.id), 5_000);
+    });
+
+    expect(seen).toEqual([
+      [1, 1],
+      [2, 1],
     ]);
   });
 

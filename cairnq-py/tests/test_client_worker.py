@@ -5,6 +5,8 @@ import pytest
 from cairnq import TaskError, Worker
 from cairnq.errors import TaskFailed, TaskTimeout
 
+from .helpers import wait_for
+
 
 async def test_call_timeout_keeps_task_running(client, db_path):
     # No worker for this name -> call should time out and the task stays queued.
@@ -178,6 +180,32 @@ async def test_a_handler_knows_how_many_attempts_its_task_has(client, db_path):
 
     assert result == {"ok": True}
     assert seen == [(1, 2), (2, 2)]
+
+
+async def test_an_attempt_past_max_attempts_is_still_the_last(client, db_path):
+    """A task retried by hand keeps its attempt count, so the attempt it runs
+    as is past `max_attempts`. That is why "is this the last one" is `>=`:
+    read as `==` it would say no, and the failure is final all the same."""
+    worker = Worker.sqlite(
+        db_path, queues=["default"], poll_interval_ms=20, retry_backoff_ms=0
+    )
+    seen = []
+
+    @worker.task("flaky")
+    async def flaky(ctx):
+        seen.append((ctx.attempt, ctx.max_attempts))
+        raise RuntimeError("boom")
+
+    async def failed(task_id):
+        return (await client.get(task_id)).status == "failed"
+
+    task = await client.submit("flaky", {}, max_attempts=1)
+    async with worker.background():
+        await wait_for(lambda: failed(task.id), timeout_s=5.0)
+        assert (await client.retry(task.id)).status == "queued"
+        await wait_for(lambda: failed(task.id), timeout_s=5.0)
+
+    assert seen == [(1, 1), (2, 1)]
 
 
 async def test_bare_task_decorator_uses_function_name(client, db_path):
