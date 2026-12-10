@@ -192,6 +192,16 @@ A worker **leases** a task rather than popping it:
   cannot supply: the same worker can lose a task and claim it again, and a
   handler left over from the first attempt would otherwise pass the check
   against the second.
+
+  One case the attempt does not tell apart: `retry` with `reset_attempt` starts
+  the count over, so attempt numbers are used a second time. A handler left
+  over from the first attempt 1 passes the check against the second if the
+  same worker claims the task again while that handler is still running and
+  its context has not been flagged — the task was recovered and failed for
+  good, then reset by hand, all inside one heartbeat interval of the worker
+  that lost it. The lease clock did not close that window either; a caller
+  that resets attempts on tasks whose handlers may still be alive should let
+  the lease lapse first.
 - **`:attempt` may be `NULL`, and then the check is `(running, worker_id)`
   alone.** That is for a caller that holds a task id and a worker id and nothing
   else — a test, an operator's script. An SDK's worker and task context MUST
@@ -217,16 +227,6 @@ A worker **leases** a task rather than popping it:
   check covers what follows: the same worker may re-claim the task
   under the same `worker_id`, and a leftover handler's write would otherwise
   pass the ownership check against the *new* attempt.
-
-  One case the attempt does not tell apart: `retry` with `reset_attempt` starts
-  the count over, so attempt numbers are used a second time. A handler left
-  over from the first attempt 1 passes the check against the second if the
-  same worker claims the task again while that handler is still running and
-  its context has not been flagged — the task was recovered and failed for
-  good, then reset by hand, all inside one heartbeat interval of the worker
-  that lost it. The lease clock did not close that window either; a caller
-  that resets attempts on tasks whose handlers may still be alive should let
-  the lease lapse first.
 - **A hung handler is bounded by an SDK-side ceiling, not by the protocol.** The
   heartbeat renews the lease for as long as the handler runs, so a handler that
   never returns would hold its task `running` forever. Each SDK offers a worker
