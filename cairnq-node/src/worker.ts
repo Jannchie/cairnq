@@ -322,15 +322,15 @@ export class Worker {
     if (opts.maxRunMs != null && opts.maxRunMs <= 0) {
       throw new Error(`maxRunMs must be > 0, got ${opts.maxRunMs}`);
     }
-    if (opts.stopGraceMs != null && !(opts.stopGraceMs >= 0)) {
-      throw new Error(`stopGraceMs must be >= 0, got ${opts.stopGraceMs}`);
-    }
     for (const [resource, capacity] of Object.entries(opts.resources ?? {})) {
       if (!Number.isInteger(capacity) || capacity < 1) {
         throw new Error(
           `resources[${JSON.stringify(resource)}] must be an integer >= 1, got ${capacity}`,
         );
       }
+    }
+    if (opts.stopGraceMs != null && !(opts.stopGraceMs >= 0)) {
+      throw new Error(`stopGraceMs must be >= 0, got ${opts.stopGraceMs}`);
     }
     if (opts.maxQueueDepth != null) {
       store.useBackpressure({
