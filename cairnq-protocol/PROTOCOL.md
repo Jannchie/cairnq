@@ -289,7 +289,8 @@ specializations), `heartbeat`, `heartbeat_batch`, `progress`, `complete`,
 Connect-time, run by both SDKs before any of the above: `protocol_version` (the
 version guard), `installations` (the schema guard — see "Schema" below) and, on
 Postgres, `lock_migrations` (the cold-start lock — see "Schema" below).
-Neither is a state transition; both are reads the SDK makes on the way up.
+None is a state transition: the first two are reads the SDK makes on the way up,
+the third a lock held for the length of one transaction.
 
 `stats` is the one aggregate read: task counts grouped by queue and status
 (`stats.sql`). SDKs zero-fill the statuses a queue has no rows in; a queue with
