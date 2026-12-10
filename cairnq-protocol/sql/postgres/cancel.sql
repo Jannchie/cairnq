@@ -6,8 +6,10 @@
 update cairnq_tasks
 set
     status = case when status = 'queued' then 'canceled' else status end,
+    -- Asked twice, the time of the first request stands (see the SQLite twin).
     cancel_requested_at_ms = case when status = 'running'
-                                  then (extract(epoch from now()) * 1000)::bigint
+                                  then coalesce(cancel_requested_at_ms,
+                                                (extract(epoch from now()) * 1000)::bigint)
                                   else cancel_requested_at_ms end,
     completed_at_ms = case when status = 'queued'
                            then (extract(epoch from now()) * 1000)::bigint else completed_at_ms end,
