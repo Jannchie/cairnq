@@ -589,10 +589,10 @@ exception object:
 ```
 
 SDKs wrap a terminal `failed` task's envelope as `TaskFailed` (both SDKs), with
-the envelope's fields unpacked onto the exception. Both export the shape itself as
-`ErrorEnvelope`, the type of a task's `error`. A `failed` task always has one; a
-task in any other status may still carry the envelope of an earlier attempt, since
-only `retry` clears it.
+the envelope's fields unpacked onto the exception and the id of the task that
+failed beside them. Both export the shape itself as `ErrorEnvelope`, the type of
+a task's `error`. A `failed` task always has one; a task in any other status may
+still carry the envelope of an earlier attempt, since only `retry` clears it.
 
 Errors the *worker* survives — a `claim` that threw, a store write that failed
 while finalizing — are not task state and never reach the database. They go to the
