@@ -217,6 +217,16 @@ A worker **leases** a task rather than popping it:
   check covers what follows: the same worker may re-claim the task
   under the same `worker_id`, and a leftover handler's write would otherwise
   pass the ownership check against the *new* attempt.
+
+  One case the attempt does not tell apart: `retry` with `reset_attempt` starts
+  the count over, so attempt numbers are used a second time. A handler left
+  over from the first attempt 1 passes the check against the second if the
+  same worker claims the task again while that handler is still running and
+  its context has not been flagged — the task was recovered and failed for
+  good, then reset by hand, all inside one heartbeat interval of the worker
+  that lost it. The lease clock did not close that window either; a caller
+  that resets attempts on tasks whose handlers may still be alive should let
+  the lease lapse first.
 - **A hung handler is bounded by an SDK-side ceiling, not by the protocol.** The
   heartbeat renews the lease for as long as the handler runs, so a handler that
   never returns would hold its task `running` forever. Each SDK offers a worker
@@ -233,7 +243,9 @@ A worker **leases** a task rather than popping it:
   loss off the *absences* rather than off an error. `:attempts` runs parallel to
   `:ids` and each row is checked against the attempt named for it, since one
   worker can hold tasks on different attempts; `NULL` for the whole list checks
-  `(running, worker_id)` alone, as `:attempt` does. A worker holding 256 leases
+  `(running, worker_id)` alone, as `:attempt` does. Bind every attempt or none:
+  a `NULL` for a single row is not defined, and the dialects differ on it
+  (Postgres leaves that row unchecked, SQLite does not renew it). A worker holding 256 leases
   would otherwise write 256 rows every heartbeat interval — on SQLite, 256 turns
   of the single write lock for work nobody is waiting on. It returns only `id`
   and `cancel_requested_at_ms`, not whole rows: per-task cancellation still rides
