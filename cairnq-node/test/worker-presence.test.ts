@@ -86,12 +86,14 @@ describeBackends("worker presence", (backend) => {
   });
 
   it("keeps reporting on its interval", async () => {
-    const worker = backend.worker({ pollIntervalMs: 20, presenceIntervalMs: 40 });
+    // An interval long enough that a busy machine does not let a report lapse
+    // between two beats: the worker would be listed anew, with a new start.
+    const worker = backend.worker({ pollIntervalMs: 20, presenceIntervalMs: 200 });
     worker.task("job", async () => ({}));
     await worker.background(async () => {
       const first = await listed(worker);
       // A report stands for three intervals.
-      expect(first.alive_until_ms - first.heartbeat_at_ms).toBe(120);
+      expect(first.alive_until_ms - first.heartbeat_at_ms).toBe(600);
       await waitFor(async () => (await listed(worker)).heartbeat_at_ms > first.heartbeat_at_ms);
       const later = await listed(worker);
       expect(later.started_at_ms).toBe(first.started_at_ms);

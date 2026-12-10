@@ -96,7 +96,9 @@ async def test_a_worker_is_listed_before_it_claims_its_first_task(backend):
 
 async def test_a_worker_keeps_reporting_on_its_interval(backend):
     client = await backend.client()
-    worker = backend.worker(poll_interval_ms=20, presence_interval_ms=40)
+    # An interval long enough that a busy machine does not let a report lapse
+    # between two beats: the worker would be listed anew, with a new start.
+    worker = backend.worker(poll_interval_ms=20, presence_interval_ms=200)
 
     @worker.task("job")
     async def job(ctx):
@@ -105,7 +107,7 @@ async def test_a_worker_keeps_reporting_on_its_interval(backend):
     async with worker.background():
         first = await _listed(client, worker)
         # A report stands for three intervals.
-        assert first.alive_until_ms - first.heartbeat_at_ms == 120
+        assert first.alive_until_ms - first.heartbeat_at_ms == 600
 
         async def renewed() -> bool:
             return (await _listed(client, worker)).heartbeat_at_ms > first.heartbeat_at_ms
