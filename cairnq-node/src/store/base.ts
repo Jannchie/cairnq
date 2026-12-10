@@ -552,7 +552,21 @@ export abstract class TaskStore {
         // takes no key lock) may have deleted it — cascading the key row away —
         // between our statements' snapshots. A vanished task means the key is
         // free after all, whatever the strategy.
-        const current = (await fetch("get", { id: existing[0].task_id }))[0];
+        let current = (await fetch("get", { id: existing[0].task_id }))[0];
+        // A queued task past its deadline is finished in every way but the
+        // row: no worker will run it, and the sweep that says so runs only
+        // when a worker polls. Settle it here, so the strategy decides on
+        // what the task is — reusing it would hand the caller a task that
+        // can only fail as expired, and replacing it would record a cancel
+        // nobody asked for.
+        if (
+          conflict !== "reject" &&
+          current?.status === "queued" &&
+          current.expires_at_ms != null
+        ) {
+          await fetch("expire_queued", { expired_error: EXPIRED_ERROR_JSON });
+          current = (await fetch("get", { id: existing[0].task_id }))[0];
+        }
         if (current) {
           if (conflict === "reject") throw new AlreadyExists(key);
           if (reusable(conflict, current.status as TaskStatus)) return this.toTask(current);
