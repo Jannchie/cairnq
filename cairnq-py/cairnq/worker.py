@@ -265,7 +265,13 @@ class _ClaimPlanner:
         # — so without a local tally two sources sharing a resource would each
         # see its full ceiling and together overshoot it.
         taken: dict[str, int] = {}
-        for src in self._sources:
+        # The sources as they stood when this plan began. A handler registered
+        # while a claim below is in flight replaces them (see rebuild), and
+        # turning the order of the old ones into the new tuple would put a
+        # source back that no longer exists — its names drawn twice per poll,
+        # and without the resource they have since been given.
+        sources = self._sources
+        for src in sources:
             if left <= 0:
                 break
             own = self._headroom(src, taken)
@@ -280,7 +286,7 @@ class _ClaimPlanner:
             left -= len(calls)
             if src.resource is not None:
                 taken[src.resource] = taken.get(src.resource, 0) + len(calls)
-        if drawn:
+        if drawn and self._sources is sources:
             served = [src for src, _ in drawn]
             self._sources = (
                 tuple(s for s in self._sources if s not in served) + tuple(served)

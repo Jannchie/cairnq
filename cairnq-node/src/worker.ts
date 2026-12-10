@@ -239,7 +239,13 @@ class ClaimPlanner {
     // without a local tally two sources sharing a resource would each see its
     // full ceiling and together overshoot it.
     const taken = new Map<string, number>();
-    for (const src of this.sources) {
+    // The sources as they stood when this plan began. A handler registered
+    // while a claim below is in flight replaces them (see rebuild), and
+    // turning the order of the old ones into the new list would put a source
+    // back that no longer exists — its names drawn twice per poll, and
+    // without the resource they have since been given.
+    const sources = this.sources;
+    for (const src of sources) {
       if (left <= 0) break;
       const quota = Math.min(this.headroom(src, taken) ?? left, left);
       if (quota <= 0) continue;
@@ -252,7 +258,7 @@ class ClaimPlanner {
         taken.set(src.resource, (taken.get(src.resource) ?? 0) + calls.length);
       }
     }
-    if (drawn.length) {
+    if (drawn.length && this.sources === sources) {
       const served = new Set(drawn.map((d) => d.src));
       this.sources = [...this.sources.filter((s) => !served.has(s)), ...served];
     }

@@ -386,6 +386,55 @@ describe("resources", () => {
     expect(sessions).toBe(2);
   });
 
+  it("keeps the resource ceiling of a handler registered during a claim", async () => {
+    // Registering replaces the worker's draws. A claim that was in flight when
+    // that happened used to put its old draw back beside the new ones, and the
+    // old one knew nothing of the resource the name had just been given.
+    let live = 0;
+    let peak = 0;
+    const render = async (_ctx: unknown, payload: Record<string, unknown>) => {
+      // Claimed before the name had a resource, so it holds no unit of one.
+      if (payload.early) return;
+      peak = Math.max(peak, ++live);
+      await sleep(100);
+      live--;
+    };
+    let done = false;
+    class RegistersMidClaim extends SQLiteStore {
+      override async claimSession<T>(
+        input: Parameters<SQLiteStore["claimSession"]>[0],
+        plan: Parameters<SQLiteStore["claimSession"]>[1],
+      ): Promise<T | undefined> {
+        return super.claimSession(input, (claim) =>
+          plan(async (names, limit) => {
+            const rows = await claim(names, limit);
+            if (rows.length && !done) {
+              done = true;
+              worker.task("render", { resource: "gpu" }, render);
+            }
+            return rows;
+          }),
+        ) as Promise<T | undefined>;
+      }
+    }
+    const worker = new Worker(new RegistersMidClaim(dbPath), ["default"], {
+      pollIntervalMs: 10,
+      concurrency: 4,
+      resources: { gpu: 1 },
+    });
+    worker.task("render", render);
+
+    const ids = [(await client.submit("render", { early: true })).id];
+    await worker.background(async () => {
+      await waitFor(() => done, 5_000);
+      ids.push(...(await submitMany("render", 3)));
+      await waitFor(() => allTerminal(client, ids), 5_000);
+    });
+    await worker.close();
+
+    expect(peak).toBe(1);
+  });
+
   it("rejects an undeclared resource at registration", () => {
     // A typo would otherwise read as an unbounded resource — silently removing
     // the ceiling the caller asked for, which is the whole point of the option.

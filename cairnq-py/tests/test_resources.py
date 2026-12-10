@@ -364,6 +364,60 @@ async def test_work_behind_a_full_resource_opens_no_claim_transaction(client, db
     assert sessions == 2
 
 
+async def test_a_handler_registered_during_a_claim_keeps_its_resource_ceiling(client, db_path):
+    """Registering replaces the worker's draws. A claim that was in flight
+    when that happened used to put its old draw back beside the new ones, and
+    the old one knew nothing of the resource the name had just been given."""
+    live = peak = 0
+
+    async def render(ctx, payload):
+        nonlocal live, peak
+        if payload.get("early"):
+            # Claimed before the name had a resource, so it holds no unit of one.
+            return
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.1)
+        live -= 1
+
+    class RegistersMidClaim(SQLiteStore):
+        done = False
+
+        async def claim_session(self, *, plan, **kwargs):
+            async def during(claim):
+                async def claiming(names, limit):
+                    rows = await claim(names, limit)
+                    if rows and not self.done:
+                        self.done = True
+                        worker.register("render", render, resource="gpu")
+                    return rows
+
+                return await plan(claiming)
+
+            return await super().claim_session(plan=during, **kwargs)
+
+    store = RegistersMidClaim(db_path)
+    worker = Worker(
+        store, ["default"], poll_interval_ms=10, concurrency=4, resources={"gpu": 1}
+    )
+    worker.register("render", render)
+
+    ids = [(await client.submit("render", {"early": True})).id]
+    try:
+        async with worker.background():
+            await wait_for(lambda: _is(store.done), timeout_s=5.0)
+            ids += [(await client.submit("render", {})).id for _ in range(3)]
+            await wait_for(lambda: all_terminal(client, ids), timeout_s=5.0)
+    finally:
+        await worker.close()
+
+    assert peak == 1
+
+
+async def _is(value: bool) -> bool:
+    return value
+
+
 async def test_an_undeclared_resource_is_rejected_at_registration(db_path):
     """A typo would otherwise read as an unbounded resource — silently removing
     the ceiling the caller asked for, which is the whole point of the option."""
