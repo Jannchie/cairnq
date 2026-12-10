@@ -227,6 +227,39 @@ async def test_a_released_task_with_a_cancel_requested_ends_canceled(backend):
     assert (await client.get(task.id)).status == "canceled"
 
 
+async def test_a_task_claimed_as_the_grace_ends_is_released_unstarted(backend):
+    # The stop lands while the claim is in flight and its grace period is
+    # already over when the claim returns. The task was claimed, so it has
+    # to be given back — and its handler must not run for a task that is.
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, lease_ms=60_000)
+    started: list[str] = []
+
+    @worker.task("job")
+    async def job(ctx):
+        started.append(ctx.task_id)
+        await asyncio.Event().wait()
+
+    claim = worker._store.claim_session
+
+    async def claim_then_stop(**kwargs):
+        claimed = await claim(**kwargs)
+        if claimed:
+            worker.stop(grace_ms=0)
+        return claimed
+
+    worker._store.claim_session = claim_then_stop
+    ids = [(await client.submit("job", {}, max_attempts=1)).id for _ in range(2)]
+    await asyncio.wait_for(worker.run(concurrency=2), 5)
+
+    assert started == []
+    for task_id in ids:
+        task = await client.get(task_id)
+        assert task.status == "queued"
+        assert task.attempt == 0
+        assert task.worker_id is None
+
+
 async def test_a_stopped_worker_refuses_to_run_again(backend):
     await backend.client()
     worker = backend.worker(poll_interval_ms=20)

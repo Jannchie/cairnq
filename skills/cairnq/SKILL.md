@@ -201,7 +201,9 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   `stop_grace_ms` below the platform's kill timeout: handlers see
   `ctx.stopping`, and what is still running when the grace ends is returned to
   the queue with its attempt handed back. A stopped worker cannot be run again —
-  create a new one.
+  create a new one. A Python sync handler runs on a thread that cannot be
+  interrupted: its task is released on time, but the process exits only when
+  the thread returns, so have it check `ctx.stopping`.
 - **Progress belongs to the attempt.** Anything returning a task to `queued` — a
   retryable failure, `retry`, a crash — clears `progress`/`message`. Terminal tasks
   keep them, so a failed task still shows how far it got.

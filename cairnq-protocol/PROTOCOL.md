@@ -218,7 +218,9 @@ A worker **leases** a task rather than popping it:
   uses). The worker stops claiming and handlers see `ctx.stopping`; one still
   running when the grace ends is abandoned exactly as at the `max_run_ms`
   ceiling below — flagged lease-lost, its outcome discarded — and each task it
-  had not settled itself is released. Without a grace period a stop waits for
+  had not settled itself is released. A task claimed by a poll that returns
+  after the grace has ended is released without its handler being started.
+  Without a grace period a stop waits for
   its handlers without limit, as before. A release that cannot be written
   falls back to what there was before it existed: the lease expires and
   recovery redelivers the task, an attempt spent.
