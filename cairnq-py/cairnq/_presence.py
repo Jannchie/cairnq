@@ -96,12 +96,15 @@ class Presence:
         in, so a worker that has started claiming is already visible."""
         await self._beat()
         self._beats = asyncio.create_task(self._run())
-        # The run that started this may end without stopping it — cancelled, or
-        # failed. Its reports then end too, and the row lapses as a dead
-        # worker's would, rather than a timer outliving the worker it describes.
-        owner = asyncio.current_task()
-        if owner is not None:
-            owner.add_done_callback(lambda _: self._done.set())
+
+    def end(self) -> None:
+        """Stop reporting, and leave the row to lapse as a dead worker's would.
+
+        For a run that ends without a clean stop — cancelled, or failed. It
+        writes nothing, because a run being cancelled cannot be made to wait
+        on the store; what it must not do is keep a timer going that reports
+        a worker which no longer runs."""
+        self._done.set()
 
     async def stop(self) -> None:
         """Stop reporting and take the row away, so a worker that stopped

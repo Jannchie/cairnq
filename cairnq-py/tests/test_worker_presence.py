@@ -159,6 +159,26 @@ async def test_a_dead_worker_stops_being_listed_and_a_running_one_removes_its_ro
         assert await client.store.worker_gone() == []
 
 
+async def test_a_cancelled_run_stops_reporting_while_its_caller_lives_on(backend):
+    # The run is cancelled, but the task that awaited it carries on — a
+    # timeout around `run()`, a supervisor that catches the cancellation.
+    # The worker no longer runs, so it must stop being reported.
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, presence_interval_ms=30)
+
+    @worker.task("job")
+    async def job(ctx):
+        return {}
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(worker.run(), 0.15)
+    # Three missed reports (90 ms) and the row has lapsed; a beat that
+    # outlived the run would keep renewing it.
+    await asyncio.sleep(0.4)
+    assert await client.has_worker("job") is False
+    assert await client.list_workers() == []
+
+
 async def test_presence_interval_0_is_not_listed_and_runs_tasks_all_the_same(backend):
     client = await backend.client()
     worker = backend.worker(poll_interval_ms=20, presence_interval_ms=0)

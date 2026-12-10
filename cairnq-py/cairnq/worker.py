@@ -625,6 +625,12 @@ class Worker:
             # stops being listed now, not once the calls it already has are done.
             if presence is not None:
                 await presence.stop()
+        except BaseException:
+            # Cancelled or failed, so the stop above was never reached (or was
+            # cut short): the reports end with the run all the same.
+            if presence is not None:
+                presence.end()
+            raise
         finally:
             if running:
                 await asyncio.gather(*running, return_exceptions=True)

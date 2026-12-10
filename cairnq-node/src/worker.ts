@@ -318,8 +318,12 @@ export class Worker {
       throw new Error(`maxRunMs must be > 0, got ${opts.maxRunMs}`);
     }
     const presenceMs = opts.presenceIntervalMs ?? 0;
-    if (!Number.isFinite(presenceMs) || presenceMs < 0) {
-      throw new Error(`presenceIntervalMs must be >= 0, got ${opts.presenceIntervalMs}`);
+    // The ceiling is the longest delay a timer takes: past it Node fires
+    // after 1 ms instead, which would turn the report into a write loop.
+    if (!Number.isFinite(presenceMs) || presenceMs < 0 || presenceMs > 2_147_483_647) {
+      throw new Error(
+        `presenceIntervalMs must be between 0 and 2147483647, got ${opts.presenceIntervalMs}`,
+      );
     }
     for (const [resource, capacity] of Object.entries(opts.resources ?? {})) {
       if (!Number.isInteger(capacity) || capacity < 1) {

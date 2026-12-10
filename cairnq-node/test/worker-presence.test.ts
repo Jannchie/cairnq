@@ -149,6 +149,11 @@ describeBackends("worker presence", (backend) => {
     expect(() => backend.worker({ presenceIntervalMs: -1 })).toThrow(/presenceIntervalMs/);
   });
 
+  it("refuses an interval longer than a timer can wait", () => {
+    // Node runs such a timer after 1 ms: a report every millisecond.
+    expect(() => backend.worker({ presenceIntervalMs: 2 ** 31 })).toThrow(/presenceIntervalMs/);
+  });
+
   it("hands a report that failed to onError and loses no task over it", async () => {
     const reported: { err: unknown; phase: string }[] = [];
     const worker = backend.worker({

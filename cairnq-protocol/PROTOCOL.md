@@ -581,6 +581,10 @@ Three statements, none of which reads or writes a task:
   it yet, so the answer does not depend on when a sweep last ran.
 
 The clock is the lease clock: the database's on Postgres, the SDK's on SQLite.
+On SQLite the processes sharing a file are therefore assumed to share a clock,
+as they do on one host: a process whose clock runs ahead by most of a report's
+lifetime would sweep away the rows of workers that are still running, until
+their next report puts them back.
 
 What a worker does with them is the same in both SDKs:
 
@@ -592,7 +596,8 @@ What a worker does with them is the same in both SDKs:
 - When it stops it calls `worker_gone` with its own id as soon as it has left
   the claim loop, so a worker that stopped cleanly is delisted at once, while
   one that was killed stays listed until its last report lapses (45 s at the
-  default).
+  default). A run that ends any other way — cancelled, or failed — stops
+  reporting at once and lapses the same way.
 - The report runs on its own timer, **not in the claim path**. An idle SQLite
   worker polls without taking the write lock at all (`claimable_probe`), and a
   report per poll would give that back; on the timer it costs two single-row
