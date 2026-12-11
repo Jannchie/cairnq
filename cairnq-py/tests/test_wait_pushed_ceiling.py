@@ -153,10 +153,14 @@ class _Pushing(FakeExecutor):
     whether a notification sent through it reaches the listener — a pooler in
     transaction mode accepts the LISTEN and delivers nothing."""
 
-    def __init__(self, *, listens: bool = True, delivers: bool = True, gate=None):
+    def __init__(
+        self, *, listens: bool = True, delivers: bool = True, gate=None, proof_gate=None
+    ):
         super().__init__(listen=self._listen if listens else None)
         self.delivers = delivers
         self.gate = gate
+        #: Held open, the proof's query does not come back.
+        self.proof_gate = proof_gate
         self.listened = 0
         self.sent: list[str] = []
         self.drop = lambda: None
@@ -174,6 +178,8 @@ class _Pushing(FakeExecutor):
         if "pg_notify" in text:
             channel, payload = values
             self.sent.append(payload)
+            if self.proof_gate is not None:
+                await self.proof_gate.wait()
             if self.delivers and self._notify is not None:
                 self._notify(channel, payload)
             return []
@@ -247,6 +253,28 @@ async def test_a_postgres_watch_stops_being_live_on_a_drop_and_rereads_once_it_i
     started = time.monotonic()
     await watch.wait(5_000)
     assert time.monotonic() - started < 1
+    watch.close()
+    await store.close()
+
+
+async def test_a_dropped_listener_reconnects_while_its_proof_is_still_out():
+    """The proof is a query on the pool. With every connection busy it can wait
+    a long time, and the listener that drops meanwhile must not have to wait
+    for it before it may reconnect."""
+    answer = asyncio.Event()
+    executor = _Pushing(proof_gate=answer)
+    store = _store(executor)
+    watch = store.task_done_watch("t1")
+
+    await wait_for(lambda: len(executor.sent) == 1)
+    assert watch.live is False  # subscribed, not proven
+
+    executor.drop()
+    assert watch.live is False  # and asking starts the reconnect
+    await wait_for(lambda: executor.listened == 2, timeout_s=1.0)
+    assert executor.listened == 2
+
+    answer.set()
     watch.close()
     await store.close()
 

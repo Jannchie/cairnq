@@ -130,6 +130,8 @@ class PostgresStore(TaskStore):
         # store to the base class's plain polling.
         self._listener: Any = None
         self._listener_connecting: asyncio.Task | None = None
+        #: The proof of the current listener while its query is out.
+        self._proving: asyncio.Task | None = None
         # Whether the current listener has shown that it delivers — see
         # _prove_push. A subscription that was accepted is not one that
         # works: a pooler in transaction mode takes the LISTEN and hands the
@@ -337,6 +339,11 @@ class PostgresStore(TaskStore):
             self._listener_connecting.cancel()
             with contextlib.suppress(BaseException):
                 await self._listener_connecting
+        proving, self._proving = self._proving, None
+        if proving is not None:
+            proving.cancel()
+            with contextlib.suppress(BaseException):
+                await proving
         self._release_waiters()
         executor, self._executor = self._executor, None
         # An injected executor belongs to the caller, whose other work would not
@@ -468,7 +475,14 @@ class PostgresStore(TaskStore):
             for watches in self._done_watches.values():
                 for watch in watches:
                     watch.fired = True
-            await self._prove_push(executor)
+            # A task of its own: the proof is a query on the pool, which
+            # may be a long time coming, and a listener that drops meanwhile
+            # reconnects only once this start-up has returned.
+            if self._proving is not None:
+                self._proving.cancel()
+            self._proving = asyncio.get_running_loop().create_task(
+                self._prove_push(executor)
+            )
         finally:
             self._listener_connecting = None
 

@@ -541,7 +541,9 @@ so its next wait returns at once: what finished in between notified nobody.
 With the push live, the poll under a wait on a task id is only a guard against a
 notification that never arrives — a listener connection that died without
 reporting it — so its default ceiling rises from 500ms to 5s, which is then the
-most such a wait can be late by, for a tenth of the reads. The watch reports
+most such a wait can be late by, for a tenth of the reads. That includes a
+handler's `ctx.wait`, which takes no `max_poll_ms` / `maxPollMs` to name another
+ceiling with; the client's `wait` and `call` do. The watch reports
 whether it is covered (`live`), and the longer nap is taken only on that word:
 
 - **Live means shown to deliver, not subscribed.** A LISTEN that was accepted

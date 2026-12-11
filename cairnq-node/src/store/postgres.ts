@@ -509,7 +509,10 @@ export class PostgresStore extends TaskStore {
       for (const [key, set] of this.waiters) {
         if (key.startsWith("done:")) for (const w of [...set]) w();
       }
-      await this.provePush(executor);
+      // Not awaited: the proof is a query on the pool, which may be a long
+      // time coming, and a listener that drops meanwhile reconnects only
+      // once this start-up has returned. It never rejects.
+      void this.provePush(executor);
     } catch {
       // Anything unexpected (e.g. `pg` failed to load): off for good rather
       // than a retry loop that cannot succeed.

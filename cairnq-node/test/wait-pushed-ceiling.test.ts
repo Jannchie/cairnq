@@ -43,7 +43,8 @@ describe("wait poll ceiling while the completion is pushed", () => {
    */
   async function napsOf(
     wait: () => Promise<unknown>,
-    live: (beat: number) => boolean,
+    // null: a watch with no `live` member at all.
+    live: ((beat: number) => boolean) | null,
     beats = PUSHED.length,
   ): Promise<number[]> {
     const store = client.store;
@@ -56,10 +57,8 @@ describe("wait poll ceiling while the completion is pushed", () => {
         if (naps.length > beats + 3) throw new Error("the wait outlived its task");
       },
       close() {},
-      get live() {
-        return live(naps.length);
-      },
     };
+    if (live) Object.defineProperty(watch, "live", { get: () => live(naps.length) });
     const realWatch = store.taskDoneWatch.bind(store);
     store.taskDoneWatch = () => watch;
     try {
@@ -83,6 +82,13 @@ describe("wait poll ceiling while the completion is pushed", () => {
   it("keeps the 500ms ceiling when nothing is pushing", async () => {
     expect(MAX_POLL_MS).toBe(500);
     const naps = await napsOf(waitById(), () => false);
+    expect(naps).toEqual(UNPUSHED);
+  });
+
+  it("reads a watch that does not say whether it is pushed as one that is not", async () => {
+    // `live` is optional so that a store written before it existed still
+    // satisfies the interface; its waits stay on the unpushed schedule.
+    const naps = await napsOf(waitById(), null);
     expect(naps).toEqual(UNPUSHED);
   });
 
@@ -159,8 +165,16 @@ describe("a Postgres watch says whether the push is live", () => {
    * `delivers` is whether a notification sent through it reaches the listener —
    * a pooler in transaction mode accepts the LISTEN and delivers nothing.
    */
-  function pushing(opts: { listens?: boolean; delivers?: boolean; gate?: Promise<void> } = {}) {
-    const { listens = true, delivers = true, gate } = opts;
+  function pushing(
+    opts: {
+      listens?: boolean;
+      delivers?: boolean;
+      gate?: Promise<void>;
+      /** Held open, the proof's query does not come back. */
+      proofGate?: Promise<void>;
+    } = {},
+  ) {
+    const { listens = true, delivers = true, gate, proofGate } = opts;
     const state = { listened: 0, drop: (): void => {}, sent: [] as string[] };
     let notify: ((channel: string, payload?: string) => void) | null = null;
     const session: PgSession = {
@@ -168,6 +182,7 @@ describe("a Postgres watch says whether the push is live", () => {
         if (/pg_notify/.test(text)) {
           const [channel, payload] = values as [string, string];
           state.sent.push(payload);
+          await proofGate;
           if (delivers) notify?.(channel, payload);
           return [];
         }
@@ -260,11 +275,28 @@ describe("a Postgres watch says whether the push is live", () => {
     await store.close();
   });
 
-  it("reads a watch that does not say whether it is pushed as one that is not", () => {
-    // `live` is optional so that a store written before it existed still
-    // satisfies the interface.
-    const silent: DoneWatch = { wait: async () => {}, close: () => {} };
-    expect(silent.live === true).toBe(false);
+  it("reconnects a dropped listener while its proof is still out", async () => {
+    // The proof is a query on the pool. With every connection busy it can
+    // wait a long time, and the listener that drops meanwhile must not have
+    // to wait for it before it may reconnect.
+    let answer!: () => void;
+    const { executor, state } = pushing({
+      proofGate: new Promise<void>((resolve) => (answer = resolve)),
+    });
+    const store = new PostgresStore(executor);
+    await store.connect();
+    const watch = store.taskDoneWatch("t1");
+    await waitFor(() => state.sent.length === 1);
+    expect(watch.live).toBe(false); // subscribed, not proven
+
+    state.drop();
+    expect(watch.live).toBe(false); // and asking starts the reconnect
+    await waitFor(() => state.listened === 2, 1_000);
+    expect(state.listened).toBe(2);
+
+    answer();
+    watch.close();
+    await store.close();
   });
 });
 
