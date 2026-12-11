@@ -242,7 +242,9 @@ and a JSON protocol.
   `purge` can (queue, status, name). A one-off drain is `purge()` with the same
   filters.
 
-  The first sweep runs about half a minute after the handle connects and then once
+  The first sweep runs about half a minute after the handle is created
+  (TypeScript) or connects (Python) — sooner where the interval is shorter, or as
+  `firstSweepDelayMs` / `first_sweep_delay_ms` says — and then once
   per interval (an hour by default), so a process that lives only minutes still
   sweeps. `await tasks.sweep()` applies the same rules on demand — after a
   backfill, or as the last step of a short-lived job. Closing the handle waits

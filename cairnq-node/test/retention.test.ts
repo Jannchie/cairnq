@@ -351,6 +351,58 @@ describe("retention drains", () => {
     expect(calls).toBe(1);
   });
 
+  it("waits for a sweep that was started while it was stopping", async () => {
+    // stop() waited for the sweeps in flight when it looked. One called while
+    // it was still waiting was not among them, and went on purging into the
+    // store its caller was about to close.
+    const gates: Array<() => void> = [];
+    let inFlight = 0;
+    const slow = {
+      purge: async () => {
+        inFlight++;
+        await new Promise<void>((r) => gates.push(r));
+        inFlight--;
+        return [];
+      },
+    } as unknown as TaskStore;
+    const sweeper = new RetentionSweeper(slow, { olderThanMs: 0, intervalMs: 3_600_000 });
+
+    const first = sweeper.sweep();
+    let stopped = false;
+    const stop = sweeper.stop().then(() => (stopped = true));
+    await new Promise((r) => setTimeout(r, 10)); // stop() is now waiting on `first`
+    const second = sweeper.sweep();
+    gates[0]();
+    await first;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopped, "stop() returned with a purge still in flight").toBe(false);
+    expect(inFlight).toBe(1);
+
+    gates[1]();
+    await stop;
+    await second;
+    expect(inFlight).toBe(0);
+  });
+
+  it("ends a drain that is stopped between two batches without another purge", async () => {
+    // The stop lands while the drain has handed the loop back. It must not
+    // come back for one more statement first.
+    let calls = 0;
+    const store = {
+      purge: async () => {
+        calls++;
+        // Fires during the yield that follows this batch: queued before the
+        // yield's own timer, after the check that precedes it.
+        if (calls === 1) setTimeout(() => void sweeper.stop(), 0);
+        return Array.from({ length: FULL_BATCH }, (_, i) => `t${calls}-${i}`);
+      },
+    } as unknown as TaskStore;
+    const sweeper = new RetentionSweeper(store, { olderThanMs: 0, intervalMs: 3_600_000 });
+
+    expect(await sweeper.sweep()).toBe(FULL_BATCH);
+    expect(calls).toBe(1);
+  });
+
   it("still drains on demand after it has been stopped", async () => {
     // sweep() is documented as a direct call — "after a backfill, or from a
     // maintenance command" — and stop() used to leave it crippled. `stopping` is

@@ -191,8 +191,10 @@ export class RetentionSweeper {
     await this.loop;
     this.loop = null;
     // Settled, not resolved: a direct sweep that failed has its own caller
-    // to tell.
-    await Promise.allSettled([...this.sweeps]);
+    // to tell. Until none is left rather than once over those in flight now:
+    // a sweep() called while this waits is one more purge that must not
+    // outlive the store, and `stopping` ends it after its first statement.
+    while (this.sweeps.size) await Promise.allSettled([...this.sweeps]);
     // Cleared, and the signal re-armed, now that the loop is provably gone.
     // `stopping` is how a sweep in flight cuts itself short, so leaving it set
     // would silently truncate a later on-demand sweep() — a supported call — to
