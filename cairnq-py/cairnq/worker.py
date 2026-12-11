@@ -1091,10 +1091,28 @@ class Worker:
         TaskContext._owned), then the handler task is cancelled and left to die at
         its next await. The caller records the handler_timeout failure; lease
         recovery is NOT involved, so redelivery is immediate."""
-        if self._max_run_ms is None:
-            return await invoke()
+        # A task of its own even without a ceiling, because that is what tells
+        # the two cancellations apart: the handler ending in a CancelledError of
+        # its own making leaves `runner` cancelled and this coroutine untouched,
+        # while the worker's own task being cancelled raises here and leaves
+        # `runner` to be told. Awaiting the handler inline cannot distinguish
+        # them, and `Task.cancelling()` — which could — is 3.11+.
         runner = asyncio.create_task(invoke())
-        done, _ = await asyncio.wait({runner}, timeout=self._max_run_ms / 1000)
+        timeout = None if self._max_run_ms is None else self._max_run_ms / 1000
+        try:
+            done, _ = await asyncio.wait({runner}, timeout=timeout)
+        except asyncio.CancelledError:
+            # This call is being torn down from outside (the loop is closing).
+            # Pass it on to the handler, as an inline await would have — and,
+            # as an inline await would have, do not return before the handler
+            # has unwound: whoever cancelled the worker closes the store next,
+            # and the handler's own cleanup may still be writing through it.
+            # Bounded like the attempt itself, and a second cancellation ends
+            # the wait at once.
+            runner.cancel()
+            runner.add_done_callback(_consume_result)
+            await asyncio.wait({runner}, timeout=timeout)
+            raise
         if done:
             return runner.result()  # or re-raises what the handler raised
         for ctx in ctxs:
