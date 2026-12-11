@@ -196,6 +196,11 @@ and a JSON protocol.
 - **A wait you can resume.** `wait`/`call` time out without stopping the task, and
   `wait(err.task_id)` — or `wait_by_key(key)` from a process that never held the
   id — picks the same wait back up instead of running the work again.
+- **Work that is only worth doing soon.** `expires_in_ms` on submit: a task no
+  worker started in time is never run and ends `failed` with code `expired`.
+  `cancel(id, if_queued=True)` cancels a task only if no worker has it, in one
+  statement — no read-then-cancel race. `call(..., cancel_on_timeout=True)`
+  cancels the task when the caller stops waiting.
 - **Key conflict strategies**: `reuse` (dedupe work in flight), `reuse-succeeded`
   (also serve a finished result as a cache), `reject`, `replace`.
 - **Lease-based claim** with heartbeat and automatic recovery — a crashed worker's
@@ -264,6 +269,24 @@ and a JSON protocol.
   `queue_depth(queue, max_depth)` is the same read without the blocking, for a
   producer that would rather shed load than wait. The limit is soft across
   several producers (see PROTOCOL.md).
+
+- **Knowing whether anyone is there to run a task.** A queued task looks the
+  same with no worker handling its name as with every such worker busy, so
+  workers report themselves — the queues they claim from, the names they
+  handle — and the client can ask:
+
+  ```python
+  await tasks.has_worker("embed", queue="gpu")   # is a running worker serving it?
+  await tasks.list_workers()                     # who is running, and what they serve
+  ```
+
+  A `wait` / `call` that times out on a task still queued asks for you:
+  `TaskTimeout.served_by` (`servedBy`) is how many running workers handle that
+  name on that queue, and the message says so — "no running worker reports a
+  handler" rather than a guess. A worker is listed from before its first claim
+  until it stops, or for 45 s after it dies; `presence_interval_ms` /
+  `presenceIntervalMs` on the worker tunes that, and 0 turns reporting off.
+  It is a diagnostic, not a lock: nothing about claiming depends on it.
 
 ### At-least-once, not exactly-once
 

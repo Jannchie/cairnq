@@ -76,8 +76,13 @@ export class QueueFull extends CairnQError {
 /** One line of "why hasn't this finished" from the last snapshot wait()
  * observed. No worker running, no handler for the name, wrong queue, and two
  * processes on different database files all look identical from the API side —
- * queued, never claimed — so that case names the likely causes. */
-function timeoutDetail(task: Task | null, key: string | null): string {
+ * queued, never claimed — so that case names the likely causes.
+ *
+ * `servedBy` is how many live workers report a handler for the task's name on
+ * its queue, when wait looked (see TaskTimeout.servedBy). With it the queued
+ * case stops guessing: nobody is there to run the task, or somebody is and has
+ * not got to it. */
+function timeoutDetail(task: Task | null, key: string | null, servedBy: number | null): string {
   if (!task) {
     return key === null
       ? "task not found — wrong database file, or already purged?"
@@ -85,14 +90,23 @@ function timeoutDetail(task: Task | null, key: string | null): string {
   }
   if (isQueued(task)) {
     const delayMs = task.run_at_ms - nowMs();
+    const handler = `a handler for '${task.name}' on queue '${task.queue}'`;
     if (task.attempt === 0 && delayMs <= 0) {
-      return (
-        `never claimed by a worker — is a worker running with a handler for ` +
-        `'${task.name}' on queue '${task.queue}', against this same database?`
-      );
+      if (servedBy === null) {
+        return `never claimed by a worker — is a worker running with ${handler}, against this same database?`;
+      }
+      return servedBy === 0
+        ? `never claimed by a worker — no running worker reports ${handler}; is one started, against this same database?`
+        : `never claimed by a worker — ${servedBy} running worker(s) report ${handler}, so they are busy or the task is behind a backlog`;
     }
     const next = delayMs > 0 ? `, next run in ~${delayMs}ms` : "";
-    return `still queued (attempt ${task.attempt}/${task.max_attempts})${next}`;
+    const served =
+      servedBy === null || delayMs > 0
+        ? ""
+        : servedBy === 0
+          ? `; no running worker reports ${handler}`
+          : `; ${servedBy} running worker(s) report ${handler}`;
+    return `still queued (attempt ${task.attempt}/${task.max_attempts})${next}${served}`;
   }
   if (cancelRequested(task)) return "cancel requested, waiting for the handler to observe it";
   return `still running (attempt ${task.attempt}/${task.max_attempts})`;
@@ -109,23 +123,55 @@ function timeoutDetail(task: Task | null, key: string | null): string {
  * the task the key pointed at, or the key itself when it pointed at nothing —
  * there was no id to report. */
 export class TaskTimeout extends CairnQError {
-  readonly task: Task | null;
+  /** Writable: `call(..., { cancelOnTimeout })` replaces it with the task as
+   * its cancel left it. */
+  task: Task | null;
   readonly key: string | null;
+  /**
+   * How many running workers report a handler for the task's name on its queue,
+   * for a task that timed out still `queued` — 0 says nobody is there to run
+   * it, anything else that those workers are busy or the task is behind a
+   * backlog. Null when there was nothing to look up (the task was not queued)
+   * or the lookup itself failed.
+   *
+   * It counts what workers report, so one on an SDK from before workers
+   * reported, or with `presenceIntervalMs: 0`, is not in it.
+   */
+  servedBy: number | null = null;
+  private readonly timeoutMs: number | null;
   constructor(
     public taskId: string,
     opts: { timeoutMs?: number; task?: Task | null; key?: string | null } = {},
   ) {
     const key = opts.key ?? null;
-    const subject = key === null ? `task ${taskId}` : `key ${key}`;
-    super(
-      opts.timeoutMs == null
-        ? `${subject} did not finish in time`
-        : `${subject} did not finish within ${opts.timeoutMs}ms: ${timeoutDetail(opts.task ?? null, key)}`,
-    );
+    super(timeoutMessage(taskId, key, opts.timeoutMs ?? null, opts.task ?? null, null));
     this.name = "TaskTimeout";
     this.task = opts.task ?? null;
     this.key = key;
+    this.timeoutMs = opts.timeoutMs ?? null;
   }
+
+  /** Record who was there to run the task, and say so in the message. Called by
+   * wait once it has looked; not part of constructing the error because the
+   * look is a read, and an error is built where no read can be awaited. */
+  explain(servedBy: number): this {
+    this.servedBy = servedBy;
+    this.message = timeoutMessage(this.taskId, this.key, this.timeoutMs, this.task, servedBy);
+    return this;
+  }
+}
+
+function timeoutMessage(
+  taskId: string,
+  key: string | null,
+  timeoutMs: number | null,
+  task: Task | null,
+  servedBy: number | null,
+): string {
+  const subject = key === null ? `task ${taskId}` : `key ${key}`;
+  return timeoutMs == null
+    ? `${subject} did not finish in time`
+    : `${subject} did not finish within ${timeoutMs}ms: ${timeoutDetail(task, key, servedBy)}`;
 }
 
 /** A waited-on task ended in `failed`. The envelope's fields are unpacked onto the

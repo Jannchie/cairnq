@@ -34,12 +34,22 @@ suite("postgres live", () => {
     client = CairnQ.postgres(LIVE_DSN);
     await client.connect(); // applies migrations (idempotent)
     admin = new pg.Pool({ connectionString: LIVE_DSN });
-    await admin.query("truncate cairnq_tasks, cairnq_task_keys");
+    await admin.query("truncate cairnq_tasks, cairnq_task_keys, cairnq_workers");
   });
 
   afterEach(async () => {
     await admin.end();
     await client.close();
+  });
+
+  it("indexes the key table's foreign key", async () => {
+    // Migration 0011. Postgres does not index the referencing side of a foreign
+    // key, so the cascade behind every purged task read the whole key table.
+    const { rows } = await admin.query(
+      "select indexname from pg_indexes " +
+        "where schemaname = current_schema() and tablename = 'cairnq_task_keys'",
+    );
+    expect(rows.map((r) => r.indexname)).toContain("cairnq_task_keys_task_idx");
   });
 
   it("round-trips a null/nested/unicode payload and jsonb result", async () => {

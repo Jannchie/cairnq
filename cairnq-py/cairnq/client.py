@@ -10,7 +10,8 @@ from ._wait import (
     poll_wait_by_key,
 )
 from .backpressure import DEFAULT_MAX_WAIT_MS, QueueDepthLimit
-from .errors import TaskCanceled, TaskFailed
+from ._presence import WorkerInfo, explains_timeout
+from .errors import TaskCanceled, TaskFailed, TaskTimeout
 from .models import Task, TaskDef, TaskRef, TaskStatus, task_name
 from .retention import Retention, RetentionSweeper
 from .store.pg_executor import PgExecutor
@@ -118,12 +119,19 @@ class CairnQ:
         priority: int = 0,
         metadata: dict[str, Any] | None = None,
         delay_ms: int = 0,
+        expires_in_ms: int | None = None,
     ) -> Task:
         """Enqueue a task. With `max_queue_depth` configured this blocks while
         the target queue is at its limit, and raises QueueFull if it stays there
         for `max_queue_wait_ms` — a soft limit across several producers.
 
-        `delay_ms` runs the task no earlier than that many ms from now."""
+        `delay_ms` runs the task no earlier than that many ms from now.
+
+        `expires_in_ms` gives up on the task if no worker has started it that
+        many ms from now: it is then never handed to a handler and ends `failed`
+        with code `expired`. It bounds the wait for a worker, not the work — a
+        task already running when the deadline passes runs on. Counted from
+        submit, so it must exceed `delay_ms`."""
         return await self._store.submit(
             name=task_name(name),
             payload=payload,
@@ -134,6 +142,7 @@ class CairnQ:
             priority=priority,
             metadata=metadata,
             delay_ms=delay_ms,
+            expires_in_ms=expires_in_ms,
         )
 
     async def get(self, task_id: str) -> Task | None:
@@ -184,11 +193,17 @@ class CairnQ:
             offset=offset,
         )
 
-    async def cancel(self, task_id: str) -> Task | None:
-        return await self._store.cancel(task_id)
+    async def cancel(self, task_id: str, *, if_queued: bool = False) -> Task | None:
+        """Cancel a task: a queued one ends `canceled` at once, a running one is
+        asked to stop (`ctx.canceled()`). Returns None for a task that is already
+        terminal or unknown.
 
-    async def cancel_by_key(self, key: str) -> Task | None:
-        return await self._store.cancel_by_key(key)
+        `if_queued` cancels only a task no worker has started, atomically: None
+        then also means "a worker has it", and it was left alone."""
+        return await self._store.cancel(task_id, if_queued=if_queued)
+
+    async def cancel_by_key(self, key: str, *, if_queued: bool = False) -> Task | None:
+        return await self._store.cancel_by_key(key, if_queued=if_queued)
 
     async def retry(self, task_id: str, *, reset_attempt: bool = False) -> Task | None:
         return await self._store.retry(task_id, reset_attempt=reset_attempt)
@@ -230,6 +245,26 @@ class CairnQ:
         and poll `queue_depth()` instead, which is bounded."""
         return await self._store.stats(queue)
 
+    async def list_workers(self) -> list[WorkerInfo]:
+        """The workers running right now, as each last reported itself: the
+        queues it claims from and the task names it has handlers for.
+
+        A worker is listed from before its first claim until it stops, or for a
+        few report intervals after it dies. One on an SDK from before workers
+        reported, or started with `presence_interval_ms=0`, runs tasks without
+        being listed."""
+        return await self._store.list_workers()
+
+    async def has_worker(self, name: str | TaskDef[Any, Any], *, queue: str | None = None) -> bool:
+        """Whether a running worker reports a handler for `name` — on `queue`,
+        when one is given. The question a queued task cannot answer for itself:
+        it looks the same with nobody there to run it as with everybody busy.
+
+        False means no worker *reports* one; see `list_workers` for who does
+        not."""
+        wanted = task_name(name)
+        return any(w.serves(wanted, queue) for w in await self._store.list_workers())
+
     async def queue_depth(self, queue: str, max_depth: int) -> int:
         """How many more tasks fit on `queue` under `max_depth` — 0 once it is
         full. The non-blocking read behind `max_queue_depth`, for a producer that
@@ -237,6 +272,7 @@ class CairnQ:
         `max_depth` index entries, so it stays cheap to ask on every enqueue."""
         return await self._store.queue_depth(queue, max_depth)
 
+    @explains_timeout
     async def wait(
         self,
         task_id: str,
@@ -260,6 +296,7 @@ class CairnQ:
             max_poll_ms=max_poll_ms,
         )
 
+    @explains_timeout
     async def wait_by_key(
         self,
         key: str,
@@ -283,6 +320,7 @@ class CairnQ:
         payload: dict[str, Any] | None = None,
         *,
         timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
+        cancel_on_timeout: bool = False,
         poll_ms: int = DEFAULT_POLL_MS,
         max_poll_ms: int = MAX_POLL_MS,
         **submit_kwargs: Any,
@@ -293,11 +331,28 @@ class CairnQ:
 
         `timeout_ms` bounds the wait, not the task: on timeout the task runs
         on, and `wait(err.task_id)` — or `wait_by_key`, from a process that only
-        has the key — resumes the wait rather than starting the work over."""
+        has the key — resumes the wait rather than starting the work over.
+
+        `cancel_on_timeout` cancels the task instead, so work nobody is waiting
+        for is not run: a task still queued ends `canceled`, one already running
+        is asked to stop. TaskTimeout is raised either way, and its `task` is the
+        task as the cancel left it. With a `key`, this cancels the task the key
+        resolved to — including one another caller's submit is sharing. See also
+        `expires_in_ms`, which keeps a task from starting once it is too late to
+        be useful."""
         task = await self.submit(name, payload, **submit_kwargs)
-        final = await self.wait(
-            task.id, timeout_ms=timeout_ms, poll_ms=poll_ms, max_poll_ms=max_poll_ms
-        )
+        try:
+            final = await self.wait(
+                task.id, timeout_ms=timeout_ms, poll_ms=poll_ms, max_poll_ms=max_poll_ms
+            )
+        except TaskTimeout as timeout:
+            if cancel_on_timeout:
+                # None means it settled between the last poll and here; the
+                # snapshot the wait took is then still the most recent there is.
+                canceled = await self.cancel(task.id)
+                if canceled is not None:
+                    timeout.task = canceled
+            raise
         if final.succeeded:
             return final.result
         if final.failed:

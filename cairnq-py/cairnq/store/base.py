@@ -26,6 +26,7 @@ if TYPE_CHECKING:  # import cycle: retention builds on the store it sweeps
     from ..retention import RetentionSweeper
 
 from .._ids import new_id
+from .._presence import WorkerInfo
 from ..backpressure import DEFAULT_MAX_WAIT_MS, QueueDepthGate, QueueDepthLimit
 from ..errors import (
     AlreadyExists,
@@ -129,6 +130,18 @@ LEASE_EXPIRED_ERROR_JSON = dump_json(
         type="LeaseExpired",
         code="lease_expired",
         message="task lease expired and max attempts reached",
+        retryable=False,
+    )
+)
+
+# What a queued task becomes when its `expires_in_ms` passes unclaimed. Not
+# retryable: the automatic retries are for attempts, and this task never got one
+# in time.
+EXPIRED_ERROR_JSON = dump_json(
+    error_envelope(
+        type="Expired",
+        code="expired",
+        message="task was not started before its deadline",
         retryable=False,
     )
 )
@@ -369,6 +382,9 @@ class TaskStore(ABC):
         correlation_id: str | None = None,
         #: Run no earlier than this many ms from now.
         delay_ms: int = 0,
+        #: Fail the task as `expired` if no worker has started it this many ms
+        #: from now. Counted from submit, like `delay_ms`, so it must exceed it.
+        expires_in_ms: int | None = None,
     ) -> Task:
         # Validate up front: untyped callers otherwise only hit the strategy
         # branch on the second submit of a key, deep inside the transaction.
@@ -381,6 +397,13 @@ class TaskStore(ABC):
             raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
         if delay_ms < 0:
             raise ValueError(f"delay_ms must be >= 0, got {delay_ms}")
+        # A deadline at or before the task's own start could never be met: the
+        # task would be submitted only to expire. That is a mistake, not a
+        # request.
+        if expires_in_ms is not None and expires_in_ms <= delay_ms:
+            raise ValueError(
+                f"expires_in_ms must be > delay_ms ({delay_ms}), got {expires_in_ms}"
+            )
         # After validation and before the first write: bad arguments should fail
         # now, not after waiting out a full queue.
         if self._gate is not None:
@@ -395,6 +418,7 @@ class TaskStore(ABC):
             "max_attempts": max_attempts,
             "priority": priority,
             "delay_ms": delay_ms,
+            "expires_in_ms": expires_in_ms,
             "parent_id": parent_id,
             "root_id": root_id or task_id,
             "correlation_id": correlation_id,
@@ -415,6 +439,20 @@ class TaskStore(ABC):
                 # key row away — between our statements' snapshots. A vanished
                 # task means the key is free after all, whatever the strategy.
                 rows = await fetch("get", {"id": existing[0]["task_id"]})
+                # A queued task past its deadline is finished in every way but
+                # the row: no worker will run it, and the sweep that says so
+                # runs only when a worker polls. Settle it here, so the
+                # strategy decides on what the task is — reusing it would hand
+                # the caller a task that can only fail as expired, and
+                # replacing it would record a cancel nobody asked for.
+                if (
+                    conflict != "reject"
+                    and rows
+                    and rows[0]["status"] == "queued"
+                    and rows[0]["expires_at_ms"] is not None
+                ):
+                    await fetch("expire_queued", {"expired_error": EXPIRED_ERROR_JSON})
+                    rows = await fetch("get", {"id": existing[0]["task_id"]})
                 if rows:
                     if conflict == "reject":
                         raise AlreadyExists(key)
@@ -426,7 +464,9 @@ class TaskStore(ABC):
                     # would rewrite a settled row (and hand a `canceled` back to
                     # whoever is waiting on it).
                     if not is_terminal_status(rows[0]["status"]):
-                        await fetch("cancel", {"id": existing[0]["task_id"]})
+                        await fetch(
+                            "cancel", {"id": existing[0]["task_id"], "if_queued": False}
+                        )
             rows = await fetch("insert_task", ins)
             await fetch("upsert_key", {"key": key, "task_id": task_id})
             return self._to_task(rows[0])
@@ -484,16 +524,27 @@ class TaskStore(ABC):
         )
         return [self._to_task(r) for r in rows]
 
-    async def cancel(self, task_id: str) -> Task | None:
-        return self._one(await self._fetch("cancel", {"id": task_id}))
+    async def cancel(self, task_id: str, *, if_queued: bool = False) -> Task | None:
+        """Cancel a task: a queued one ends `canceled` at once, a running one is
+        asked to stop. Returns the task as the statement left it, or None if it
+        was already terminal or does not exist.
+
+        `if_queued` cancels only a task no worker has. A running task is then
+        left untouched and the call returns None, so a non-None answer means the
+        task is `canceled` and its handler never ran. The check and the cancel
+        are one statement; reading the status first and cancelling after leaves
+        room for a claim in between."""
+        return self._one(
+            await self._fetch("cancel", {"id": task_id, "if_queued": if_queued})
+        )
 
     async def retry(self, task_id: str, *, reset_attempt: bool = False) -> Task | None:
         return self._one(
             await self._fetch("retry", {"id": task_id, "reset_attempt": reset_attempt})
         )
 
-    async def cancel_by_key(self, key: str) -> Task | None:
-        return await self._by_key("cancel", key, {})
+    async def cancel_by_key(self, key: str, *, if_queued: bool = False) -> Task | None:
+        return await self._by_key("cancel", key, {"if_queued": if_queued})
 
     async def retry_by_key(self, key: str, *, reset_attempt: bool = False) -> Task | None:
         return await self._by_key("retry", key, {"reset_attempt": reset_attempt})
@@ -586,6 +637,36 @@ class TaskStore(ABC):
             per[row["status"]] = int(row["count"])
         return out
 
+    async def list_workers(self) -> list[WorkerInfo]:
+        """The workers running right now, as each last reported itself: the
+        queues it claims from and the task names it has handlers for. Oldest
+        first.
+
+        A worker is listed from its first report — made before its first claim —
+        until it stops, or for a few report intervals after it dies. One on an
+        SDK from before workers reported, or with reporting turned off, is never
+        listed though it runs tasks all the same: an empty answer means nobody
+        *reports*."""
+        return [WorkerInfo.from_row(row) for row in await self._fetch("list_workers", {})]
+
+    async def worker_beat(
+        self, *, worker_id: str, queues: list[str], names: list[str], ttl_ms: int
+    ) -> WorkerInfo:
+        """Report a worker as alive for the next `ttl_ms`, with what it serves.
+        The worker's own beat calls this; see `Presence`."""
+        rows = await self._fetch(
+            "worker_beat",
+            {"worker_id": worker_id, "queues": queues, "names": names, "ttl_ms": ttl_ms},
+        )
+        return WorkerInfo.from_row(rows[0])
+
+    async def worker_gone(self, worker_id: str | None = None) -> list[str]:
+        """Remove every worker whose last report has lapsed — and `worker_id`
+        as well, when given: a worker that is stopping, which should not linger
+        until its last report runs out. Returns the ids removed."""
+        rows = await self._fetch("worker_gone", {"worker_id": worker_id})
+        return [row["worker_id"] for row in rows]
+
     # ------------------------------------------------------------- worker side
     async def claim(
         self,
@@ -663,6 +744,7 @@ class TaskStore(ABC):
             "lease_ms": lease_ms,
             "limit": 1,
             "lease_expired_error": LEASE_EXPIRED_ERROR_JSON,
+            "expired_error": EXPIRED_ERROR_JSON,
         }
         # Before the probe: a push-channel store has to know what this caller
         # waits on from its FIRST claim, not from its first empty poll.
@@ -672,6 +754,10 @@ class TaskStore(ABC):
         # Recovery must share the claim's transaction: a lease reclaimed here has
         # to be visible to the claims that follow, and to nobody in between.
         async with self._transaction() as fetch:
+            # Settle the queued tasks whose deadline has passed. The claims
+            # below skip such rows on their own, so this is about telling
+            # whoever waits, not about keeping the task from running.
+            await fetch("expire_queued", base)
             await fetch("recover_leases", base)
 
             async def claim(draw_names: list[str] | None, limit: int) -> list[Task]:

@@ -37,7 +37,8 @@ const COLUMNS = {
   json: ["payload", "result", "metadata"],
   /** Reduced to a boolean: the value is random or a clock, the presence is a fact. */
   boolean: { worker_id: "claimed_ever", lease_until_ms: "lease_held",
-             cancel_requested_at_ms: "cancel_requested", completed_at_ms: "completed" },
+             cancel_requested_at_ms: "cancel_requested", completed_at_ms: "completed",
+             expires_at_ms: "has_deadline" },
   /** Rewritten through the id map, so structure survives identity. */
   linked: ["parent_id", "root_id"],
   /** The identity column; becomes the record's key. */

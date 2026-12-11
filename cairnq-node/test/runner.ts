@@ -101,6 +101,7 @@ export class Runner {
           metadata: a.metadata,
           correlationId: a.correlation_id,
           delayMs: a.run_at_delay_ms,
+          expiresInMs: a.expires_in_ms,
         });
       case "get":
         return c.get(a.id);
@@ -122,9 +123,9 @@ export class Runner {
           offset: a.offset,
         });
       case "cancel":
-        return c.cancel(a.id);
+        return c.cancel(a.id, { ifQueued: a.if_queued });
       case "cancel_by_key":
-        return c.cancelByKey(a.key);
+        return c.cancelByKey(a.key, { ifQueued: a.if_queued });
       case "retry":
         return c.retry(a.id, { resetAttempt: a.reset_attempt });
       case "retry_by_key":
@@ -186,6 +187,19 @@ export class Runner {
         return c.stats(a.queue);
       case "queue_depth":
         return c.queueDepth(a.queue, a.max_depth);
+      case "worker_beat":
+        return s.workerBeat({
+          workerId: a.worker_id,
+          queues: a.queues,
+          names: a.names,
+          ttlMs: a.ttl_ms,
+        });
+      case "worker_gone":
+        return s.workerGone(a.worker_id);
+      case "list_workers":
+        return c.listWorkers();
+      case "has_worker":
+        return c.hasWorker(a.name, { queue: a.queue });
       case "sleep":
         await sleep(a.ms);
         return null;

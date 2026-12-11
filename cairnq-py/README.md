@@ -39,6 +39,21 @@ except TaskTimeout as e:
     # …or tasks.wait_by_key(key), from a process that never held the id.
 ```
 
+Work that is only worth doing if it starts soon:
+
+```python
+# Nobody reads this answer after 2s: never start it late (it ends `failed`,
+# code `expired`), and cancel it if the wait gives up first.
+await tasks.call(
+    "embed.query", {"text": text},
+    timeout_ms=2_000, expires_in_ms=2_000, cancel_on_timeout=True,
+)
+
+# Cancel only if no worker has it — one statement, no read-then-cancel race.
+# None: it is running (left untouched), already finished, or unknown.
+dropped = await tasks.cancel(task.id, if_queued=True)
+```
+
 Inspect a task by id/key without memorizing status strings:
 
 ```python
@@ -79,6 +94,12 @@ worker = Worker.sqlite(
 # retention is the same option in its wider forms: a per-status map, or a list
 # of RetentionRule filtering by anything purge() can (queue, status, name).
 tasks = CairnQ.sqlite("tasks.db", retention=7 * 24 * 3600_000)
+
+# Workers report the queues and names they serve (every presence_interval_ms,
+# 15s by default; 0 turns it off), so "is anyone there to run this?" has an
+# answer. A wait that times out on a queued task carries it as err.served_by.
+await tasks.has_worker("long.job", queue="default")
+await tasks.list_workers()
 ```
 
 A **sync** handler (`def`, not `async def`) is dispatched to a thread, so the

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 
-from cairnq._sql import find_protocol_root
+from cairnq._sql import find_protocol_root, load_migrations
 from cairnq.models import _JSON_COLUMNS, _MS_COLUMNS
 
 
@@ -24,7 +24,17 @@ def _columns_of_type(sql_type: str) -> list[str]:
         r"create table if not exists cairnq_tasks \((.*?)\n\);", ddl, re.S
     )
     assert table, "cannot find the cairnq_tasks DDL"
-    return re.findall(rf"^\s*(\w+)\s+{sql_type}\b", table.group(1), re.M)
+    created = re.findall(rf"^\s*(\w+)\s+{sql_type}\b", table.group(1), re.M)
+    # A later migration adds a column by ALTER rather than by editing 0001.
+    added = [
+        column
+        for _name, sql in load_migrations("postgres")
+        for column in re.findall(
+            rf"alter table cairnq_tasks add column (?:if not exists )?(\w+)\s+{sql_type}\b",
+            sql,
+        )
+    ]
+    return created + added
 
 
 def test_ms_columns_cover_every_bigint_column():

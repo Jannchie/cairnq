@@ -152,7 +152,16 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
 
 - **`submit`:** `key`, `queue` (`"default"`), `conflict` (`reuse` |
   `reuse-succeeded` | `reject` | `replace`), `maxAttempts` (3), `priority`,
-  `metadata`, `delayMs`.
+  `metadata`, `delayMs`, `expiresInMs` (a start deadline, counted from submit: a
+  task no worker started in time is never run and ends `failed` with
+  `code: "expired"`; a task already running is not interrupted).
+- **`cancel(id, {ifQueued: true})`** cancels only a task no worker has, in one
+  statement: a task back means it is `canceled` and no handler was running it; `null` means it
+  is running (left untouched), terminal or unknown. Use it instead of reading
+  the status and then cancelling.
+- **`call(..., {cancelOnTimeout: true})`** cancels the task when the wait times
+  out; `TaskTimeout` is still thrown and its `.task` is the task after the
+  cancel (`canceled`, or `running` with a cancel requested).
 - **`list`:** `status`, `queue`, `name`, `rootId`, `correlationId`, `limit` (100),
   `beforeId`. Newest first. Page by passing the last task's id as `beforeId` /
   `before_id` until a page comes back empty — not with `offset`, which still
@@ -231,13 +240,26 @@ operational.
 
 `call` returns the result on success, otherwise raises/throws `TaskFailed` (read
 `.code` / `.message` / `.retryable` / `.details`; raw envelope on `.error`),
-`TaskCanceled`, or `TaskTimeout` — on which **the task keeps running**.
+`TaskCanceled`, or `TaskTimeout` — on which **the task keeps running** unless the
+call passed `cancelOnTimeout` / `cancel_on_timeout`. A result nobody will read
+after N ms should also carry `expiresInMs` / `expires_in_ms`, so a backlog does
+not spend workers on it.
 
 A timeout is a wait that ended, not work that was lost. Resume it with
 `wait(err.taskId)`, or `waitByKey(key)` from a process that never held the id —
 never by re-submitting under the key and hoping the conflict strategy hands the
 finished task back. `waitByKey` re-resolves the key on each poll, so it follows a
 `replace` onto the new task.
+
+A timeout on a task still `queued` says whether anyone was there to run it:
+`err.servedBy` / `err.served_by` is the number of running workers that report a
+handler for that name on that queue. 0 means start a worker (or fix its queue,
+its handler name, or the database it points at); anything else means the workers
+are busy. Ask ahead of time with `hasWorker(name, {queue})` /
+`has_worker(name, queue=...)`, or list them with `listWorkers()`. Workers report
+every `presenceIntervalMs` (15 s; 0 turns it off), so one that was killed stays
+listed for up to 45 s, and one on an older SDK is never listed — treat the
+answer as a diagnostic, not as a guard to branch on before submitting.
 
 ## Typed tasks (optional, worth it as task types grow)
 
