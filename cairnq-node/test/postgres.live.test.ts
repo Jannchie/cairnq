@@ -174,7 +174,10 @@ suite("postgres live", () => {
     const workerDsn = new URL(LIVE_DSN);
     workerDsn.searchParams.set("application_name", "cairnq_idle_loss");
     const worker = Worker.postgres(workerDsn.toString(), {
-      pollIntervalMs: 50,
+      // A slow poll, so that the connections are idle when they are killed:
+      // one caught inside a claim reports as phase `claim` instead, which is
+      // not the case this test is about. The notification still wakes it.
+      pollIntervalMs: 2_000,
       onError: (err, info) => errors.push({ err, phase: info.phase }),
     });
     worker.task("ping", () => ({ pong: true }));
