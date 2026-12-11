@@ -391,10 +391,11 @@ and a partial one covering terminal rows only, so it builds over the smaller hal
 of the table and no older SDK reads it. The lock still has to be held while it
 builds, so a large database wants the same window — just a shorter one.
 
-Migration `0014` is the larger case again: it builds three indexes over the
-whole table for `list`'s filters, about **3.6s for a 1M-row, 430MB SQLite
-database** on the same disk — inside the default busy timeout at that size, and
-past it not far above. It also grows the database by about 130 bytes a row.
+Migration `0014` is the larger case again: it builds four indexes over the
+whole table for `list`'s filters, **5 to 7s for a 1M-row, 430MB SQLite
+database** on the same disk — at the default busy timeout of 5s at that size, so
+a database of a million tasks or more wants the window too. It also grows the
+database by about 160 bytes a row.
 
 Small databases — the desktop app, the single-host service, anything under a few
 hundred thousand rows — need none of this. The rebuild is milliseconds and the

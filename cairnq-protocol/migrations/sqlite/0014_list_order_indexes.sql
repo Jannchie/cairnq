@@ -30,16 +30,25 @@
 -- inside the filter's own entries. The same plan on 3.37.2, 3.45.3, 3.46.0 and
 -- 3.50.4, analyzed or not, which is what the plan tests pin.
 --
--- Three indexes, not one per combination. `status`, `queue` and `name` are the
--- filters a value can be common for; `root_id` and `correlation_id` name a
--- chain, a handful of rows, and keep the one-column indexes they have. Several
+-- One index per filter, not one per combination. `status`, `queue` and `name`
+-- are the filters a value can be common for. `root_id` names a chain, a
+-- handful of rows, and every task has one, so the planner prices its
+-- one-column index for what it is and it stays. `correlation_id` names a
+-- handful too, but most tasks have none, and the statistics average the NULLs
+-- in: 9,524 rows per value on the table above with twenty chains of fifty. On
+-- that estimate a cursor page of a chain walked the primary key filtering for
+-- it — 50 to 67ms (SQLite 3.45.3) for 25 rows the index finds in 0.2ms. Its
+-- index gets the id as well, so the cursor is a range inside the chain's own
+-- entries and no estimate decides. Several
 -- filters at once are still the planner's to arrange: it reads through one
 -- filter's index and checks the others row by row, or seeks a claim index and
 -- sorts. A combination that is rare among the rows it reads through — `failed`
 -- tasks of a busy queue, read through the queue's index — walks that filter's
 -- rows: 59ms on the table above (SQLite 3.50.4), where seeking a claim index
 -- and sorting the 33 matches took 0.17ms before this migration made the ordered
--- walk available. Indexes of (queue, status, id) and (name, status, id) would
+-- walk available. That is not the ceiling: the cost is one pass over whatever
+-- the filter read through matches, which is most of the table when that
+-- filter is `status = succeeded` and the other one is rare. Indexes of (queue, status, id) and (name, status, id) would
 -- close that, at a write on every status change each; they are left out until
 -- a deployment shows it needs them.
 --
@@ -49,18 +58,21 @@
 -- the cost 0010 removed a status index to save, paid again here for an index a
 -- read does consult. One task's life as the table sees it (insert, queued ->
 -- running, running -> succeeded) on SQLite 3.50.4 with 200k rows behind it:
--- 62us before, 60us after, a difference inside the run-to-run spread. On disk
--- the three add about 130 bytes a row: 429MB -> 558MB at 1M rows with empty
--- payloads.
+-- 62us before, 60us after, a difference inside the run-to-run spread — measured
+-- with the three new indexes; the id added to the correlation index is written
+-- on insert and purge only. On disk the four changes add about 160 bytes a
+-- row: 429MB -> 591MB at 1M rows with empty payloads.
 --
--- cairnq_tasks_name_idx keeps its name and gains a column, as 0008's indexes
--- did: it is still "the index list reads for a name", and (name, id) serves
--- every lookup (name) did from its prefix.
+-- cairnq_tasks_name_idx and cairnq_tasks_correlation_idx keep their names and
+-- gain a column, as 0008's indexes did: each is still "the index list reads
+-- for that filter", and (column, id) serves every lookup (column) did from
+-- its prefix.
 --
--- All three are built inside the migration's write transaction, over every row:
--- 3.6s for a 1M-row, 430MB database on a warm local SSD (about 1.2s each), so
--- under the default busy timeout at that size and past it not far above. See
--- "Upgrading" in the README for a large database.
+-- All four are built inside the migration's write transaction, over every row:
+-- 1.2 to 2.0s each for a 1M-row, 430MB database on a warm local SSD, 5 to 7s
+-- together across runs — at the default busy timeout of 5s at that size, and
+-- under it only well below. See "Upgrading" in the README for a large
+-- database.
 --
 -- An SDK older than this migration is unaffected apart from the writes: it
 -- names no index, and it orders list by created_at_ms, which none of these
@@ -69,5 +81,7 @@ drop index if exists cairnq_tasks_name_idx;
 create index cairnq_tasks_name_idx on cairnq_tasks (name, id);
 create index if not exists cairnq_tasks_status_id_idx on cairnq_tasks (status, id);
 create index if not exists cairnq_tasks_queue_id_idx on cairnq_tasks (queue, id);
+drop index if exists cairnq_tasks_correlation_idx;
+create index cairnq_tasks_correlation_idx on cairnq_tasks (correlation_id, id);
 
 update cairnq_meta set value = '14' where key = 'schema_version';

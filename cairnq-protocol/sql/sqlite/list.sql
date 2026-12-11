@@ -18,9 +18,11 @@
 -- A filter does not change that. `status`, `queue` and `name` each have an
 -- index of (column, id) — migration 0014 — so a filtered page is found by the
 -- filter and is already in the order it is returned in, and the cursor is a
--- range inside the filter's own entries. `root_id` and `correlation_id` match
--- a chain's handful of rows and sort them. Several filters together are read
--- through one of them and checked against the rest.
+-- range inside the filter's own entries. `correlation_id` has the same kind
+-- of index, because most tasks have none and the planner's average for the
+-- column is useless; `root_id` matches a chain's handful of rows and sorts
+-- them. Several filters together are read through one of them and checked
+-- against the rest.
 -- params: status, queue, name, root_id, correlation_id, before_id, limit, offset
 select * from cairnq_tasks
 where (:status is null or status = :status)

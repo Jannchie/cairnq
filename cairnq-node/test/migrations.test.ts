@@ -74,6 +74,7 @@ describe("migrations", () => {
     expect(names.has("cairnq_tasks_status_id_idx")).toBe(true);
     expect(names.has("cairnq_tasks_queue_id_idx")).toBe(true);
     expect(indexColumns(path, "cairnq_tasks_name_idx")).toEqual(["name", "id"]);
+    expect(indexColumns(path, "cairnq_tasks_correlation_idx")).toEqual(["correlation_id", "id"]);
     expect(meta(path, "schema_version")).toBe("14");
   });
 
@@ -93,8 +94,10 @@ describe("migrations", () => {
     db.close();
 
     expect(indexNames(path).has("cairnq_tasks_completed_idx")).toBe(false);
-    // 0001's index on the name alone, which 0014 rebuilds with the id behind it.
+    // 0001's indexes on one column alone, which 0014 rebuilds with the id
+    // behind it.
     expect(indexColumns(path, "cairnq_tasks_name_idx")).toEqual(["name"]);
+    expect(indexColumns(path, "cairnq_tasks_correlation_idx")).toEqual(["correlation_id"]);
     expect(meta(path, "schema_version")).toBe("1");
 
     const client = CairnQ.sqlite(path);
@@ -109,6 +112,10 @@ describe("migrations", () => {
       expect(indexNames(path).has("cairnq_tasks_status_id_idx")).toBe(true);
       expect(indexNames(path).has("cairnq_tasks_queue_id_idx")).toBe(true);
       expect(indexColumns(path, "cairnq_tasks_name_idx")).toEqual(["name", "id"]);
+      expect(indexColumns(path, "cairnq_tasks_correlation_idx")).toEqual([
+        "correlation_id",
+        "id",
+      ]);
       expect(meta(path, "schema_version")).toBe("14");
       // 0013: the worker table exists on an upgraded database too.
       expect(await client.listWorkers()).toEqual([]);

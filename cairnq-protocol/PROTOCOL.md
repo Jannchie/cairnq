@@ -500,9 +500,11 @@ of the filter's column followed by the id (migration `0014`), so a `list` by
 one of them is found by the filter and is already in the order it is returned
 in: the first page costs its `limit` and a cursor page is a seek, whether the
 value is on every task or on ten, and whether or not the planner has statistics
-— pinned by test. The chain filters (`root_id`,
-`correlation_id`) match a handful of rows; they keep their one-column index,
-under a cursor too, and sort that handful.
+— pinned by test. `correlation_id` has the same kind of index for a different
+reason: most tasks have none, SQLite's average for the column counts the NULLs,
+and on that estimate a cursor page of a chain walked the primary key instead.
+`root_id` matches a handful of rows and every task has one; it keeps its
+one-column index, under a cursor too, and sorts that handful.
 
 Several of `status`, `queue` and `name` together have no index of their own.
 The planner reads through one filter's index and checks the others row by row,
@@ -510,8 +512,9 @@ or seeks a claim index and sorts what matched, and SQLite chooses by each
 column's average selectivity, not by the values asked for. A combination that
 is rare among the rows it reads through — `failed` tasks of a busy queue, read
 through the queue's index — costs a walk of that filter's rows: about 60 ms
-where the queue holds 67k of 200k tasks. Postgres keeps counts per value and can
-read through the rarer filter.
+where the queue holds 67k of 200k tasks, and up to one pass over the table
+when the filter read through is `succeeded`. Postgres keeps counts per value
+and can read through the rarer filter.
 
 `get_status` / `get_status_by_key` are the **status-only probes** behind the wait
 loop: `id` and `status` alone, because a waiting caller asks nothing but "is it
