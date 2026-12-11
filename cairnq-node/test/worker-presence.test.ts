@@ -109,7 +109,23 @@ describeBackends("worker presence", (backend) => {
       expect(await client.hasWorker("late")).toBe(false);
       worker.task("late", async () => ({}));
       await waitFor(() => client.hasWorker("late"));
+      expect(await client.hasWorker("late")).toBe(true);
     });
+  });
+
+  it("delists a run that fails at once", async () => {
+    // Failed, not stopped: it still takes its row away instead of leaving it
+    // to lapse.
+    const worker = backend.worker({ pollIntervalMs: 20, presenceIntervalMs: 60_000 });
+    worker.task("job", async () => ({}));
+    (worker as unknown as { idle: () => Promise<void> }).idle = async () => {
+      await listed(worker);
+      throw new Error("boom");
+    };
+
+    await expect(worker.run()).rejects.toThrow("boom");
+    expect(await client.listWorkers()).toEqual([]);
+    await worker.close();
   });
 
   it("stops listing a worker that died, and a running worker removes what it left", async () => {

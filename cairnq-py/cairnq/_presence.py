@@ -100,10 +100,9 @@ class Presence:
     def end(self) -> None:
         """Stop reporting, and leave the row to lapse as a dead worker's would.
 
-        For a run that ends without a clean stop — cancelled, or failed. It
-        writes nothing, because a run being cancelled cannot be made to wait
-        on the store; what it must not do is keep a timer going that reports
-        a worker which no longer runs."""
+        For a run that was cancelled. It writes nothing, because a run being
+        cancelled cannot be made to wait on the store; what it must not do is
+        keep a timer going that reports a worker which no longer runs."""
         self._done.set()
 
     async def stop(self) -> None:

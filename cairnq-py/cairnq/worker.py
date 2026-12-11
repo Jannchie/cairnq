@@ -33,7 +33,7 @@ from .store.sqlite import SQLiteStore
 
 Handler = Callable[..., Any]
 # Where an error the worker recovered from came from.
-ErrorPhase = Literal["claim", "execute"]
+ErrorPhase = Literal["claim", "execute", "presence"]
 OnError = Callable[[BaseException, dict[str, Any]], None]
 
 # retry_delay_ms and the two backoff defaults are imported above rather than
@@ -625,9 +625,16 @@ class Worker:
             # stops being listed now, not once the calls it already has are done.
             if presence is not None:
                 await presence.stop()
+        except Exception:
+            # Failed, so the stop above was never reached — but a run that
+            # failed can still write: it is delisted as on a clean stop.
+            if presence is not None:
+                await presence.stop()
+            raise
         except BaseException:
-            # Cancelled or failed, so the stop above was never reached (or was
-            # cut short): the reports end with the run all the same.
+            # Cancelled, so the stop above was never reached (or was cut
+            # short), and a run being cancelled cannot be made to wait on the
+            # store: the reports end with the run, and the row lapses.
             if presence is not None:
                 presence.end()
             raise

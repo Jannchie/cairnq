@@ -611,8 +611,9 @@ What a worker does with them is the same in both SDKs:
 - When it stops it calls `worker_gone` with its own id as soon as it has left
   the claim loop, so a worker that stopped cleanly is delisted at once, while
   one that was killed stays listed until its last report lapses (45 s at the
-  default). A run that ends any other way — cancelled, or failed — stops
-  reporting at once and lapses the same way.
+  default). A run that fails is delisted like one that stopped. A run that is
+  cancelled (Python: the task awaiting `run()`) cannot wait on the store: it
+  stops reporting at once and its row lapses like a killed worker's.
 - The report runs on its own timer, **not in the claim path**. An idle SQLite
   worker polls without taking the write lock at all (`claimable_probe`), and a
   report per poll would give that back; on the timer it costs two single-row
