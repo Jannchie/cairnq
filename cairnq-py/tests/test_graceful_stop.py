@@ -22,9 +22,15 @@ from cairnq import LostLease
 from .helpers import all_terminal, wait_for
 
 
-async def test_a_handler_that_outlasts_the_grace_period_has_its_task_released(backend):
+@pytest.mark.parametrize("max_run_ms", [None, 60_000], ids=["unbounded", "max_run_ms"])
+async def test_a_handler_that_outlasts_the_grace_period_has_its_task_released(
+    backend, max_run_ms
+):
+    # With a run ceiling the handler is a task of its own, and cancelling the
+    # call did not reach it: its task was given back, and it ran on after run()
+    # had returned, with nothing left to stop it.
     client = await backend.client()
-    worker = backend.worker(poll_interval_ms=20, stop_grace_ms=100)
+    worker = backend.worker(poll_interval_ms=20, stop_grace_ms=100, max_run_ms=max_run_ms)
     seen: dict = {}
     started = asyncio.Event()
 
