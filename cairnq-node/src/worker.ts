@@ -697,8 +697,9 @@ export class Worker {
         // A LostLease is about one task: the one whose write was refused, whose
         // context is flagged by now. Recording anything more for that task
         // would be refused too, so it is left alone — and it is the only one.
-        // The rest of a batch still hold their leases and are failed like the
-        // leftovers of any other thrown error; leaving them as well, which this
+        // The rest of a batch are not known to have lost theirs and are failed
+        // like the leftovers of any other thrown error (a write the store
+        // refuses in turn for one that has); leaving them as well, which this
         // used to do, parked every one of them until its lease expired, with an
         // attempt spent and nothing recorded as to why.
         const left = err instanceof LostLease ? ctxs.filter((c) => !c.lostLease) : ctxs;

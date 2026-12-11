@@ -437,8 +437,9 @@ through one context was refused because that task is no longer this worker's,
 so nothing more can be recorded for it — and nothing is. The same holds for
 every context flagged lease-lost by then, whichever of them the error came
 through: the heartbeat may have found several gone. It says nothing about
-the rest of the batch, which still hold their leases and are failed like the
-leftovers of any other error. (An SDK that instead records nothing for the whole
+the rest of the batch, which are not known to have lost their leases and are
+failed like the leftovers of any other error — a write the store refuses in its
+turn for a task that has lost it since. (An SDK that instead records nothing for the whole
 call leaves them `running` with no heartbeat until each lease expires.) A write
 to a task the handler itself already settled is a different thing and has its
 own error, `AlreadySettled`: the task was finished, not taken, and the context
