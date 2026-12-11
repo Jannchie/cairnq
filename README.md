@@ -260,8 +260,9 @@ and a JSON protocol.
   The limit is installed on the store, so it holds for every submit — including
   the `ctx.submit` a handler uses to spawn children, which is why `Worker` takes
   the same option (a worker process has no client handle to have set it). Only
-  a submit that adds a row waits: a keyed submit that `reuse` answers with the
-  existing task, or that `reject` turns down, returns at once on a full queue.
+  a submit that adds a row waits: a keyed submit that `reuse` or
+  `reuse-succeeded` answers with the existing task, or that `reject` turns down,
+  returns at once on a full queue.
 
   `queue_depth(queue, max_depth)` is the same read without the blocking, for a
   producer that would rather shed load than wait. The limit is soft across
