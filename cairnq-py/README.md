@@ -67,6 +67,12 @@ if task.failed and task.error:
 
 Opt-in: every API still accepts a plain name string (cross-language callers use it).
 
+With a `TypedDict` payload type, pyright checks a dict literal against it. mypy
+does not use one argument to type another's literal and reports `Cannot infer
+value of type parameter` for `call(embed, {"text": text})`; build the payload
+as its type instead — `call(embed, Embed(text=text))`, or a variable annotated
+`Embed` — and both checkers type the call.
+
 ## Running it in production
 
 ```python
