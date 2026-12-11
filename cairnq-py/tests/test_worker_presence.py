@@ -172,13 +172,55 @@ async def test_a_cancelled_run_stops_reporting_while_its_caller_lives_on(backend
     async def job(ctx):
         return {}
 
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(worker.run(), 0.15)
-    # Three missed reports (90 ms) and the row has lapsed; a beat that
-    # outlived the run would keep renewing it.
-    await asyncio.sleep(0.4)
-    assert await client.has_worker("job") is False
-    assert await client.list_workers() == []
+    cancelled = asyncio.Event()
+
+    async def supervised() -> None:
+        # The same task before and after, whichever way `wait_for` runs its
+        # argument on this Python.
+        try:
+            await worker.run()
+        except asyncio.CancelledError:
+            cancelled.set()
+        await asyncio.sleep(5)
+
+    supervisor = asyncio.ensure_future(supervised())
+    try:
+        # Listed first: a run cancelled before its first report proves nothing.
+        await _listed(client, worker)
+        supervisor.cancel()
+        await asyncio.wait_for(cancelled.wait(), 5)
+        # Three missed reports (90 ms) and the row has lapsed; a beat that
+        # outlived the run would keep renewing it.
+        await asyncio.sleep(0.4)
+        assert await client.has_worker("job") is False
+        assert await client.list_workers() == []
+    finally:
+        supervisor.cancel()
+        await asyncio.gather(supervisor, return_exceptions=True)
+        await worker.close()
+
+
+async def test_a_run_that_fails_is_delisted_at_once(backend):
+    # Failed, not cancelled: it can still write, so it takes its row away as
+    # a clean stop does instead of leaving it to lapse.
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, presence_interval_ms=60_000)
+
+    @worker.task("job")
+    async def job(ctx):
+        return {}
+
+    async def broken(*args, **kwargs):
+        await _listed(client, worker)
+        raise RuntimeError("boom")
+
+    worker._idle = broken
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            await worker.run()
+        assert await client.list_workers() == []
+    finally:
+        await worker.close()
 
 
 async def test_presence_interval_0_is_not_listed_and_runs_tasks_all_the_same(backend):

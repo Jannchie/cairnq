@@ -20,7 +20,10 @@
 --
 -- An older SDK sharing the database keeps working — it never names the column —
 -- but it does not ENFORCE it either: its claim statements carry no such filter.
--- Upgrade every worker before relying on a deadline.
+-- Nor does its `retry` clear it: a task with a deadline that an older SDK
+-- retries by hand is still overdue, and the next worker that knows the column
+-- expires it again. Upgrade every worker, and every process that retries,
+-- before relying on a deadline.
 --
 -- ADD COLUMN with no default is a catalog change on Postgres: no table rewrite,
 -- and the lock is held only for that. The index build does read the table, but

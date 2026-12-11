@@ -451,7 +451,13 @@ class TaskStore(ABC):
                     and rows[0]["status"] == "queued"
                     and rows[0]["expires_at_ms"] is not None
                 ):
-                    await fetch("expire_queued", {"expired_error": EXPIRED_ERROR_JSON})
+                    # This one task, and waiting for its row: the sweep skips
+                    # a row a worker is settling right now, which would read
+                    # back as queued.
+                    await fetch(
+                        "expire_one",
+                        {"id": existing[0]["task_id"], "expired_error": EXPIRED_ERROR_JSON},
+                    )
                     rows = await fetch("get", {"id": existing[0]["task_id"]})
                 if rows:
                     if conflict == "reject":
@@ -531,9 +537,10 @@ class TaskStore(ABC):
 
         `if_queued` cancels only a task no worker has. A running task is then
         left untouched and the call returns None, so a non-None answer means the
-        task is `canceled` and its handler never ran. The check and the cancel
-        are one statement; reading the status first and cancelling after leaves
-        room for a claim in between."""
+        task is `canceled` and no handler is running it — which is not "never
+        ran": a task waiting for a retry is queued too, with an attempt behind
+        it. The check and the cancel are one statement; reading the status
+        first and cancelling after leaves room for a claim in between."""
         return self._one(
             await self._fetch("cancel", {"id": task_id, "if_queued": if_queued})
         )

@@ -31,8 +31,9 @@ export interface SubmitOptions {
    * Give up on the task if no worker has started it this many ms from now: it
    * is then never handed to a handler and ends `failed` with code `expired`.
    * Bounds the wait for a worker, not the work — a task already running when
-   * the deadline passes runs on. Counted from submit, so it must exceed
-   * `delayMs`.
+   * the deadline passes runs on, but one that returns to the queue after it
+   * (a retry, a recovered lease) is not started again. Counted from submit,
+   * so it must exceed `delayMs`.
    */
   expiresInMs?: number;
 }
@@ -207,7 +208,7 @@ export class CairnQ {
    * asked to stop (`ctx.canceled()`). Resolves null for a task that is
    * already terminal or unknown.
    *
-   * `ifQueued` cancels only a task no worker has started, atomically: null
+   * `ifQueued` cancels only a task no worker has right now, atomically: null
    * then also means "a worker has it", and it was left alone. */
   cancel(taskId: string, opts?: CancelOptions): Promise<Task | null> {
     return this._store.cancel(taskId, opts);
@@ -316,10 +317,11 @@ export class CairnQ {
       final = await this.wait(created.id, { timeoutMs, pollMs, maxPollMs });
     } catch (err) {
       if (cancelOnTimeout && err instanceof TaskTimeout) {
-        // Null means it settled between the last poll and here; the snapshot
-        // the wait took is then still the most recent one there is.
-        const canceled = await this.cancel(created.id);
-        if (canceled) err.task = canceled;
+        // Null means it settled between the last poll and here, so the
+        // snapshot the wait took is one read behind: report the task as it
+        // ended. (Still null if it has been purged since.)
+        const latest = (await this.cancel(created.id)) ?? (await this.get(created.id));
+        if (latest) err.task = latest;
       }
       throw err;
     }
