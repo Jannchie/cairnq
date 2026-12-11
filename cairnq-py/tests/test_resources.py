@@ -414,6 +414,65 @@ async def test_a_handler_registered_during_a_claim_keeps_its_resource_ceiling(cl
     assert peak == 1
 
 
+async def test_what_a_claim_took_runs_under_the_registration_it_was_drawn_with(
+    client, db_path
+):
+    """The draw was sized for one batch of four on a resource with room for
+    one call. Split by a registration made while it was in flight — the same
+    name, no batch — its rows became four calls on that resource."""
+    live = peak = 0
+    batches: list[int] = []
+
+    async def hold():
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.1)
+        live -= 1
+
+    async def batched(items):
+        batches.append(len(items))
+        await hold()
+
+    async def single(ctx):
+        await hold()
+
+    class RegistersMidClaim(SQLiteStore):
+        done = False
+
+        async def claim_session(self, *, plan, **kwargs):
+            async def during(claim):
+                async def claiming(names, limit):
+                    rows = await claim(names, limit)
+                    if rows and not self.done:
+                        self.done = True
+                        worker.register("render", single, resource="gpu")
+                    return rows
+
+                return await plan(claiming)
+
+            return await super().claim_session(plan=during, **kwargs)
+
+    store = RegistersMidClaim(db_path)
+    worker = Worker(
+        store, ["default"], poll_interval_ms=10, concurrency=4, resources={"gpu": 1}
+    )
+    worker.register("render", batched, batch=4, resource="gpu")
+
+    ids = [(await client.submit("render", {})).id for _ in range(6)]
+    try:
+        async with worker.background():
+            await wait_for(lambda: all_terminal(client, ids), timeout_s=5.0)
+    finally:
+        await worker.close()
+
+    assert await all_terminal(client, ids)
+    # The four the first claim took ran as the batch they were drawn as; the
+    # two left went one at a time to the handler registered since.
+    assert batches == [4]
+    assert peak == 1
+
+
 async def _is(value: bool) -> bool:
     return value
 
