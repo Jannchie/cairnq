@@ -13,9 +13,10 @@
 -- Nothing in sql/ names the index: the cascade is the reader. An older SDK is
 -- unaffected, as it only gains a faster delete.
 --
--- A plain CREATE INDEX holds writes to cairnq_task_keys for the length of the
--- build. That table has one narrow row per key, so this is short where 0008's
--- rebuild of the claim indexes was not — but keyed submits do wait behind it.
+-- The build runs inside the migration's write transaction, and SQLite has one
+-- writer: every write to the database waits for it, keyed or not. The table
+-- has one narrow row per key, so this is short where 0008's rebuild of the
+-- claim indexes was not.
 create index if not exists cairnq_task_keys_task_idx on cairnq_task_keys (task_id);
 
 update cairnq_meta set value = '11' where key = 'schema_version';
