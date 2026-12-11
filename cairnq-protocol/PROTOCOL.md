@@ -489,13 +489,23 @@ supplied, `(:before_id is null or id < :before_id)` runs as `id < :before_id`.
 Left in its optional form it would be a per-row check on a scan from the newest
 task down — the walk the cursor exists to avoid.
 
-With another filter the planner has two ways to answer and picks by its
-statistics: read what the filter's index matches and sort it, or walk the key in
-order and discard what does not match. The chain filters (`root_id`,
-`correlation_id`) match a handful of rows and keep their index under a cursor,
-which is pinned by test. For `status`, `queue` and `name` either plan can be the
-cheaper one, and the worst case of both is one pass over the table — what every
-unfiltered `list` used to cost.
+A filter keeps both properties. `status`, `queue` and `name` each have an index
+of the filter's column followed by the id (migration `0014`), so a `list` by
+one of them is found by the filter and is already in the order it is returned
+in: the first page costs its `limit` and a cursor page is a seek, whether the
+value is on every task or on ten, and whether or not the planner has statistics
+— pinned by test. The chain filters (`root_id`,
+`correlation_id`) match a handful of rows; they keep their one-column index,
+under a cursor too, and sort that handful.
+
+Several of `status`, `queue` and `name` together have no index of their own.
+The planner reads through one filter's index and checks the others row by row,
+or seeks a claim index and sorts what matched, and SQLite chooses by each
+column's average selectivity, not by the values asked for. A combination that
+is rare among the rows it reads through — `failed` tasks of a busy queue, read
+through the queue's index — costs a walk of that filter's rows: about 60 ms
+where the queue holds 67k of 200k tasks. Postgres keeps counts per value and can
+read through the rarer filter.
 
 `get_status` / `get_status_by_key` are the **status-only probes** behind the wait
 loop: `id` and `status` alone, because a waiting caller asks nothing but "is it
@@ -886,7 +896,7 @@ contract that an existing SDK could get wrong.
 
 Ordinals are **one sequence shared by both dialects**, so a dialect may have no
 file at an ordinal — `0003` is the Postgres-only LISTEN/NOTIFY trigger, and SQLite
-goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012, 0013. A migration that closes an ordinal sets
+goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012, 0013, 0014. A migration that closes an ordinal sets
 `schema_version` to it in *every* dialect it ships in, so the two never report
 different numbers for the same schema. (`0003` predates this rule and sets nothing, which is why both dialects
 read 2 until 0004 takes them to 4.)

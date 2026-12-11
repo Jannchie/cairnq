@@ -35,6 +35,7 @@ around.
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 
 import pytest
@@ -97,6 +98,26 @@ def planned(tmp_path_factory):
     conn.close()
 
 
+@pytest.fixture(scope="module")
+def planned_blind(planned, tmp_path_factory):
+    """The same rows with no statistics at all — what the planner has on a
+    database nothing has analyzed yet, where it guesses a filter's selectivity
+    instead of reading it. A statement whose plan must not depend on the
+    planner's knowledge is asked through both."""
+    source = planned.execute("pragma database_list").fetchone()[2]
+    path = str(tmp_path_factory.mktemp("plans-blind") / "t.db")
+    shutil.copyfile(source, path)
+    conn = sqlite3.connect(path)
+    conn.execute("delete from sqlite_stat1")
+    conn.commit()
+    conn.close()
+    # Statistics are read when a connection loads the schema, so only a new
+    # connection plans without them.
+    conn = sqlite3.connect(path)
+    yield conn
+    conn.close()
+
+
 def plan(conn: sqlite3.Connection, statement: str, params: dict) -> str:
     """The planner's own description of how it will run this statement — for the
     text the store would actually submit, which is `specialize`'s output and not
@@ -125,7 +146,8 @@ FILTERED_CASES = [
     ("list", {"root_id": "r7"}, "cairnq_tasks_root_idx", LIST_BASE),
     ("list", {"correlation_id": "c7"}, "cairnq_tasks_correlation_idx", LIST_BASE),
     ("list", {"name": "job1"}, "cairnq_tasks_name_idx", LIST_BASE),
-    ("list", {"queue": "rpc"}, "cairnq_tasks_claim", LIST_BASE),
+    ("list", {"queue": "rpc"}, "cairnq_tasks_queue_id_idx", LIST_BASE),
+    ("list", {"status": "failed"}, "cairnq_tasks_status_id_idx", LIST_BASE),
 ]
 
 
@@ -162,6 +184,45 @@ def test_list_cursor_seeks_instead_of_walking_to_its_page(planned):
     got = plan(planned, "list", {**LIST_BASE, "before_id": "id2000"})
     assert f"{PRIMARY_KEY} (id<?)" in got, f"the cursor is no longer a range on the key: {got}"
     assert "TEMP B-TREE" not in got, f"a cursor page now sorts: {got}"
+
+
+#: list's three attribute filters, and the index migration 0014 gives each:
+#: the filter's column, then the id the result is ordered by.
+LIST_ORDER_INDEXES = [
+    ("status", "failed", "cairnq_tasks_status_id_idx"),
+    ("queue", "rpc", "cairnq_tasks_queue_id_idx"),
+    ("name", "job1", "cairnq_tasks_name_idx"),
+]
+
+
+@pytest.mark.parametrize("statistics", ["current", "none"])
+@pytest.mark.parametrize(
+    "column,value,index", LIST_ORDER_INDEXES, ids=[c[0] for c in LIST_ORDER_INDEXES]
+)
+def test_list_reads_one_filter_in_order_from_its_own_index(
+    request, statistics, column, value, index
+):
+    """A list filtered by status, queue or name must cost its `limit` whether
+    the value is on every row or on ten, and whatever the planner knows.
+
+    With an index on the filter's column alone there were two plans, each
+    one pass over the table in its own bad case: read what the filter
+    matches and sort it (bad when it matches most rows), or walk the primary
+    key and discard what does not match (bad when it matches few). Which one
+    ran depended on the SQLite version and on its statistics — 3.45 walked
+    the key for a status one row in two thousand had. An index of (column,
+    id) leaves nothing to choose: the rows are found and already in order,
+    and a cursor is a range inside the filter's own entries."""
+    conn = request.getfixturevalue("planned" if statistics == "current" else "planned_blind")
+    first = plan(conn, "list", {**LIST_BASE, column: value})
+    assert f"{index} ({column}=?)" in first, first
+    assert "TEMP B-TREE" not in first, f"list by {column} sorts what it matched: {first}"
+
+    after = plan(conn, "list", {**LIST_BASE, column: value, "before_id": "id2000"})
+    assert f"{index} ({column}=? AND id<?)" in after, (
+        f"a cursor page by {column} no longer starts at the cursor: {after}"
+    )
+    assert "TEMP B-TREE" not in after, f"a cursor page by {column} sorts: {after}"
 
 
 @pytest.mark.parametrize(

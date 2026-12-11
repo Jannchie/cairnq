@@ -21,6 +21,16 @@ function indexNames(path: string): Set<string> {
   }
 }
 
+function indexColumns(path: string, index: string): string[] {
+  const db = new Database(path);
+  try {
+    const rows = db.prepare(`pragma index_info(${index})`).all() as { name: string }[];
+    return rows.map((r) => r.name);
+  } finally {
+    db.close();
+  }
+}
+
 function meta(path: string, key: string): string | undefined {
   const db = new Database(path);
   try {
@@ -60,7 +70,11 @@ describe("migrations", () => {
     expect(names.has("cairnq_task_keys_task_idx")).toBe(true);
     // 0012: queued rows that carry a deadline.
     expect(names.has("cairnq_tasks_expiry_idx")).toBe(true);
-    expect(meta(path, "schema_version")).toBe("13");
+    // 0014: list's filters, each followed by the id it orders by.
+    expect(names.has("cairnq_tasks_status_id_idx")).toBe(true);
+    expect(names.has("cairnq_tasks_queue_id_idx")).toBe(true);
+    expect(indexColumns(path, "cairnq_tasks_name_idx")).toEqual(["name", "id"]);
+    expect(meta(path, "schema_version")).toBe("14");
   });
 
   it("upgrades a database left at an older migration", async () => {
@@ -79,6 +93,8 @@ describe("migrations", () => {
     db.close();
 
     expect(indexNames(path).has("cairnq_tasks_completed_idx")).toBe(false);
+    // 0001's index on the name alone, which 0014 rebuilds with the id behind it.
+    expect(indexColumns(path, "cairnq_tasks_name_idx")).toEqual(["name"]);
     expect(meta(path, "schema_version")).toBe("1");
 
     const client = CairnQ.sqlite(path);
@@ -90,7 +106,10 @@ describe("migrations", () => {
       expect(indexNames(path).has("cairnq_tasks_queue_completed_idx")).toBe(true);
       expect(indexNames(path).has("cairnq_task_keys_task_idx")).toBe(true);
       expect(indexNames(path).has("cairnq_tasks_expiry_idx")).toBe(true);
-      expect(meta(path, "schema_version")).toBe("13");
+      expect(indexNames(path).has("cairnq_tasks_status_id_idx")).toBe(true);
+      expect(indexNames(path).has("cairnq_tasks_queue_id_idx")).toBe(true);
+      expect(indexColumns(path, "cairnq_tasks_name_idx")).toEqual(["name", "id"]);
+      expect(meta(path, "schema_version")).toBe("14");
       // 0013: the worker table exists on an upgraded database too.
       expect(await client.listWorkers()).toEqual([]);
       const task = await client.submit("job", { v: 1 });

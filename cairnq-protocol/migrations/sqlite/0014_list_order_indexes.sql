@@ -1,0 +1,73 @@
+-- Give each of list's filters an index that ends in the id list orders by.
+--
+-- list returns tasks newest first by id, so that an unfiltered page is read
+-- straight off the primary key. With a filter that left two plans, and each is
+-- one pass over the table in its own bad case. Read what the filter's index
+-- matches and sort it: fine for a status ten tasks have, a sort of nearly the
+-- whole table for `succeeded`. Or walk the primary key and discard what does not
+-- match: fine for `succeeded`, a walk to the far end of the table for the ten.
+-- The planner picks before it knows the value, and SQLite's statistics hold an
+-- average per column, not a count per value, so which one ran was decided by
+-- the SQLite version and by whether anything had analyzed the table yet.
+--
+-- Measured through the statement as the store submits it: 200k rows, first page
+-- of 100, statistics current. Milliseconds, before -> after this migration, for
+-- a value on a fifth of the rows or more and for one on a hundred or fewer:
+--
+--     filter    value     SQLite 3.45.3     SQLite 3.50.4
+--     status    common     0.30 -> 0.29    277.54 -> 0.28
+--     status    rare      87.39 -> 0.36      0.35 -> 0.29
+--     queue     common     0.30 -> 0.27    122.73 -> 0.27
+--     queue     rare      87.96 -> 0.12      0.15 -> 0.15
+--     name      common     0.35 -> 0.28     94.66 -> 0.27
+--     name      rare      93.55 -> 0.11      0.15 -> 0.16
+--
+-- Each build had picked one plan for every value and paid for it on the values
+-- that plan is wrong for; without statistics 3.45.3 takes the other plan and is
+-- slow on the common values instead. An index of (column, id) leaves nothing
+-- to pick: the filter's rows are found by the first column and are already in
+-- id order behind it, so a page costs its `limit` and a cursor is a range
+-- inside the filter's own entries. The same plan on 3.37.2, 3.45.3, 3.46.0 and
+-- 3.50.4, analyzed or not, which is what the plan tests pin.
+--
+-- Three indexes, not one per combination. `status`, `queue` and `name` are the
+-- filters a value can be common for; `root_id` and `correlation_id` name a
+-- chain, a handful of rows, and keep the one-column indexes they have. Several
+-- filters at once are still the planner's to arrange: it reads through one
+-- filter's index and checks the others row by row, or seeks a claim index and
+-- sorts. A combination that is rare among the rows it reads through — `failed`
+-- tasks of a busy queue, read through the queue's index — walks that filter's
+-- rows: 59ms on the table above (SQLite 3.50.4), where seeking a claim index
+-- and sorting the 33 matches took 0.17ms before this migration made the ordered
+-- walk available. Indexes of (queue, status, id) and (name, status, id) would
+-- close that, at a write on every status change each; they are left out until
+-- a deployment shows it needs them.
+--
+-- What it costs. `queue` and `name` never change after the insert, so their
+-- indexes are written when a task is submitted and when it is purged, never on
+-- the claim or settle path. (status, id) is rewritten on every status change —
+-- the cost 0010 removed a status index to save, paid again here for an index a
+-- read does consult. One task's life as the table sees it (insert, queued ->
+-- running, running -> succeeded) on SQLite 3.50.4 with 200k rows behind it:
+-- 62us before, 60us after, a difference inside the run-to-run spread. On disk
+-- the three add about 130 bytes a row: 429MB -> 558MB at 1M rows with empty
+-- payloads.
+--
+-- cairnq_tasks_name_idx keeps its name and gains a column, as 0008's indexes
+-- did: it is still "the index list reads for a name", and (name, id) serves
+-- every lookup (name) did from its prefix.
+--
+-- All three are built inside the migration's write transaction, over every row:
+-- 3.6s for a 1M-row, 430MB database on a warm local SSD (about 1.2s each), so
+-- under the default busy timeout at that size and past it not far above. See
+-- "Upgrading" in the README for a large database.
+--
+-- An SDK older than this migration is unaffected apart from the writes: it
+-- names no index, and it orders list by created_at_ms, which none of these
+-- serve.
+drop index if exists cairnq_tasks_name_idx;
+create index cairnq_tasks_name_idx on cairnq_tasks (name, id);
+create index if not exists cairnq_tasks_status_id_idx on cairnq_tasks (status, id);
+create index if not exists cairnq_tasks_queue_id_idx on cairnq_tasks (queue, id);
+
+update cairnq_meta set value = '14' where key = 'schema_version';
