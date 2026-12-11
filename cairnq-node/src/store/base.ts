@@ -564,7 +564,12 @@ export abstract class TaskStore {
           current?.status === "queued" &&
           current.expires_at_ms != null
         ) {
-          await fetch("expire_queued", { expired_error: EXPIRED_ERROR_JSON });
+          // This one task, and waiting for its row: the sweep skips a row a
+          // worker is settling right now, which would read back as queued.
+          await fetch("expire_one", {
+            id: existing[0].task_id,
+            expired_error: EXPIRED_ERROR_JSON,
+          });
           current = (await fetch("get", { id: existing[0].task_id }))[0];
         }
         if (current) {
@@ -633,9 +638,10 @@ export abstract class TaskStore {
    *
    * `ifQueued` cancels only a task no worker has. A running task is then left
    * untouched and the call resolves null, so a non-null answer means the task
-   * is `canceled` and its handler never ran. The check and the cancel are one
-   * statement; reading the status first and cancelling after leaves room for
-   * a claim in between.
+   * is `canceled` and no handler is running it — which is not "never ran": a
+   * task waiting for a retry is queued too, with an attempt behind it. The
+   * check and the cancel are one statement; reading the status first and
+   * cancelling after leaves room for a claim in between.
    */
   async cancel(taskId: string, opts: CancelOptions = {}): Promise<Task | null> {
     return this.one(

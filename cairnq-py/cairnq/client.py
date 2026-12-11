@@ -129,8 +129,9 @@ class CairnQ:
         `expires_in_ms` gives up on the task if no worker has started it that
         many ms from now: it is then never handed to a handler and ends `failed`
         with code `expired`. It bounds the wait for a worker, not the work — a
-        task already running when the deadline passes runs on. Counted from
-        submit, so it must exceed `delay_ms`."""
+        task already running when the deadline passes runs on, but one that
+        returns to the queue after it (a retry, a recovered lease) is not
+        started again. Counted from submit, so it must exceed `delay_ms`."""
         return await self._store.submit(
             name=task_name(name),
             payload=payload,
@@ -185,7 +186,7 @@ class CairnQ:
         asked to stop (`ctx.canceled()`). Returns None for a task that is already
         terminal or unknown.
 
-        `if_queued` cancels only a task no worker has started, atomically: None
+        `if_queued` cancels only a task no worker has right now, atomically: None
         then also means "a worker has it", and it was left alone."""
         return await self._store.cancel(task_id, if_queued=if_queued)
 
@@ -312,11 +313,12 @@ class CairnQ:
             )
         except TaskTimeout as timeout:
             if cancel_on_timeout:
-                # None means it settled between the last poll and here; the
-                # snapshot the wait took is then still the most recent there is.
-                canceled = await self.cancel(task.id)
-                if canceled is not None:
-                    timeout.task = canceled
+                # None means it settled between the last poll and here, so
+                # the snapshot the wait took is one read behind: report the
+                # task as it ended. (Still None if it has been purged since.)
+                latest = await self.cancel(task.id) or await self.get(task.id)
+                if latest is not None:
+                    timeout.task = latest
             raise
         if final.succeeded:
             return final.result

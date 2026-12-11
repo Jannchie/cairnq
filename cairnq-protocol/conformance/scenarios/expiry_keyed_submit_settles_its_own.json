@@ -1,0 +1,13 @@
+{
+  "name": "expiry_keyed_submit_settles_its_own",
+  "description": "A keyed submit settles the overdue task under its own key and no other: an overdue task under another key stays queued until a worker sweeps it",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 1 }, "key": "a", "expires_in_ms": 60 }, "save": "a" },
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 2 }, "key": "b", "expires_in_ms": 60 }, "save": "b" },
+    { "op": "sleep", "args": { "ms": 200 } },
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 3 }, "key": "a", "conflict": "reuse" }, "save": "new", "expect": { "equals": { "status": "queued" } } },
+    { "op": "expect", "target": "$new.payload", "equals": { "n": 3 } },
+    { "op": "get", "args": { "id": "$a.id" }, "expect": { "equals": { "status": "failed" } } },
+    { "op": "get", "args": { "id": "$b.id" }, "expect": { "equals": { "status": "queued" } } }
+  ]
+}

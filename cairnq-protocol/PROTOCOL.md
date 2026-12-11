@@ -98,7 +98,7 @@ running -> failed              (fail, terminal)
 running -> queued              (fail retryable & attempt<max & no pending cancel;
                                 or lease recovery under the same condition)
 queued  -> canceled            (cancel)
-queued  -> failed              (expire_queued: `expires_at_ms` passed unclaimed)
+queued  -> failed              (expire_queued, expire_one: `expires_at_ms` passed unclaimed)
 running -> (cancel_requested)  (cancel; cooperative — worker exits via ctx.canceled())
 running -> canceled            (complete / fail / lease recovery, when a cancel
                                 was requested — cancel wins over every outcome)
@@ -258,13 +258,19 @@ not.
 - A **running** task is unaffected. The deadline bounds the wait for a worker,
   not the work; bounding the work is `max_run_ms`.
 - An explicit `retry` clears `expires_at_ms`. The deadline belonged to the
-  submit, and a task retried by hand is meant to run.
+  submit, and a task retried by hand is meant to run. An SDK from before the
+  column does not clear it — its `retry` never names the column — so a task
+  with a deadline retried by such an SDK is expired again by the next worker
+  that knows it.
 - A keyed `submit` that finds its key on a queued task with a deadline runs
-  `expire_queued` before its strategy reads the task. An overdue task no worker
-  has swept yet is therefore `failed`/`expired` by the time the strategy
+  `expire_one` on that task before its strategy reads it. An overdue task no
+  worker has swept yet is therefore `failed`/`expired` by the time the strategy
   decides: `reuse` and `reuse-succeeded` insert a new task instead of handing
   back one that can only fail, and `replace` finds nothing left to cancel.
-  `reject` raises either way and sweeps nothing.
+  `reject` raises either way and settles nothing. `expire_one` is
+  `expire_queued` for a single id, and unlike it waits for a row another
+  transaction holds: a task a worker's sweep is failing at that moment must
+  not read back as queued. It settles no other overdue task.
 - Until it is swept an overdue task is still a `queued` row, and counts toward
   `queue_depth` like any other.
 

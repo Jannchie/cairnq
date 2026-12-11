@@ -154,7 +154,9 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   `reuse-succeeded` | `reject` | `replace`), `maxAttempts` (3), `priority`,
   `metadata`, `delayMs`, `expiresInMs` (a start deadline, counted from submit: a
   task no worker started in time is never run and ends `failed` with
-  `code: "expired"`; a task already running is not interrupted).
+  `code: "expired"`; a task already running is not interrupted, but one that
+  goes back to the queue past the deadline — a retry, a recovered lease — is
+  not started again).
 - **`cancel(id, {ifQueued: true})`** cancels only a task no worker has, in one
   statement: a task back means it is `canceled` and no handler was running it; `null` means it
   is running (left untouched), terminal or unknown. Use it instead of reading

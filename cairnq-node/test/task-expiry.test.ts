@@ -171,6 +171,32 @@ describeBackends("task expiry and conditional cancel", (backend) => {
     expect((await client.get(timeout.taskId))!.status).toBe("canceled");
   });
 
+  it("reports a task that settled before the cancel as it ended", async () => {
+    // The cancel returns null for a task that is already terminal — one that
+    // settled between the wait's last poll and the cancel. The snapshot the
+    // wait took still says queued then, and is not what the caller should be
+    // told.
+    const wait = client.wait.bind(client);
+    client.wait = (async (id: string, opts?: Parameters<typeof wait>[1]) => {
+      try {
+        return await wait(id, opts);
+      } catch (err) {
+        if (err instanceof TaskTimeout) await client.cancel(id);
+        throw err;
+      }
+    }) as typeof client.wait;
+
+    const err = await client
+      .call("job", {}, { timeoutMs: 80, pollMs: 10, cancelOnTimeout: true })
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+
+    expect(err).toBeInstanceOf(TaskTimeout);
+    expect((err as TaskTimeout).task?.status).toBe("canceled");
+  });
+
   it("asks a running handler to stop when call times out with cancelOnTimeout", async () => {
     const worker = backend.worker({ pollIntervalMs: 20 });
     let observed = false;
