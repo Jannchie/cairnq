@@ -173,6 +173,27 @@ async def test_call_cancels_an_unclaimed_task_on_timeout_when_asked(backend):
     assert (await client.get(timeout.value.task_id)).status == "canceled"
 
 
+async def test_call_reports_a_task_that_settled_before_the_cancel_as_it_ended(backend):
+    """The cancel returns None for a task that is already terminal — one that
+    settled between the wait's last poll and the cancel. The snapshot the wait
+    took still says queued then, and is not what the caller should be told."""
+    client = await backend.client()
+    wait = client.wait
+
+    async def settles_late(task_id, **kwargs):
+        try:
+            return await wait(task_id, **kwargs)
+        except TaskTimeout:
+            await client.cancel(task_id)
+            raise
+
+    client.wait = settles_late
+    with pytest.raises(TaskTimeout) as timeout:
+        await client.call("job", {}, timeout_ms=80, poll_ms=10, cancel_on_timeout=True)
+
+    assert timeout.value.task is not None and timeout.value.task.status == "canceled"
+
+
 async def test_call_asks_a_running_handler_to_stop_on_timeout_when_asked(backend):
     client = await backend.client()
     worker = backend.worker(poll_interval_ms=20)
