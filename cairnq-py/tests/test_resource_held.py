@@ -13,6 +13,7 @@ Mirrors cairnq-node/test/resource-held.test.ts.
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import time
 
@@ -179,3 +180,53 @@ async def test_the_unit_is_refunded_at_once_when_the_handler_ends_with_its_call(
 
     # Far below one poll interval per task: each refund wakes the next claim.
     assert time.monotonic() - started < 1.5
+
+
+async def test_what_an_abandoned_thread_returns_is_dropped_without_an_error(client, db_path):
+    """A sync handler whose call was abandoned at the end of the grace period
+    while its thread was still out comes back with a coroutine nobody will
+    await. It is closed — and the handler task, which would have awaited it,
+    has to have been cancelled with the call, or it awaits a closed coroutine
+    and dies with an error that no one retrieves."""
+    worker = Worker.sqlite(
+        db_path,
+        poll_interval_ms=10,
+        max_run_ms=60_000,
+        stop_grace_ms=50,
+        resources={"gpu": 1},
+    )
+    loop = asyncio.get_running_loop()
+    errors: list[str] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(
+        lambda _loop, context: errors.append(repr(context.get("exception") or context["message"]))
+    )
+    entered = asyncio.Event()
+    returned = threading.Event()
+
+    async def rest():
+        await asyncio.sleep(0)
+
+    @worker.task("render", resource="gpu")
+    def render(ctx):
+        loop.call_soon_threadsafe(entered.set)
+        time.sleep(0.3)
+        returned.set()
+        return rest()
+
+    try:
+        await client.submit("render", {})
+        async with worker.background():
+            await asyncio.wait_for(entered.wait(), 5)
+        # Stopped, and the call given up, with the thread still asleep.
+        assert not returned.is_set()
+        await asyncio.to_thread(returned.wait, 5)
+        await asyncio.sleep(0.05)
+        # An exception nobody retrieved is reported when its task is collected.
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+        await worker.close()
+
+    assert errors == []
