@@ -280,8 +280,8 @@ idempotent using `task_id` or `key`.
 whole input, so it is spelled out as `conflict: "reuse-succeeded"`. Nothing ever
 hands back a `failed` task, which would poison the key until `purge`; use `retry`
 to re-run that same task. A running task whose cancellation has been requested
-is treated the same way — it can only end `canceled`, so the submit starts a new
-one.
+is treated the same way — under a worker it can only end `canceled`, so the
+submit starts a new one.
 
 ## Storage: SQLite or Postgres
 

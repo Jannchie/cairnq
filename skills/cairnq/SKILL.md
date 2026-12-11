@@ -173,7 +173,7 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   result as a cache — only safe when the key encodes the whole input — ask for
   `reuse-succeeded`. Nothing ever hands back a `failed` task; `retry` re-enqueues
   that same task if that is what you mean. A running task with a cancel request
-  pending is not handed back either: it can only end `canceled`.
+  pending is not handed back either: under a worker it can only end `canceled`.
 - **Failing a task — pick retryable or not.** `TaskError(msg)` fails
   **permanently** (`retryable=False` by default, so deterministic bugs fail fast);
   `TaskError(msg, retryable=True)` retries with backoff up to `max_attempts`. Any
