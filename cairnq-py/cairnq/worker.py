@@ -194,6 +194,9 @@ class _ClaimPlanner:
         #: In service order: the source that has gone longest without a draw
         #: comes first — see plan().
         self._sources: tuple[_ClaimSource, ...] = ()
+        #: The registrations those sources were built from. A copy, replaced
+        #: together with them, so a plan holds one consistent pair — see plan().
+        self._regs: dict[str, _Registration] = {}
         #: Calls holding units of each declared resource.
         self._in_flight: dict[str, int] = {}
 
@@ -210,6 +213,7 @@ class _ClaimPlanner:
         if shared:
             sources.append(_ClaimSource(tuple(shared), 1))
         self._sources = tuple(sources)
+        self._regs = dict(handlers)
 
     @property
     def empty(self) -> bool:
@@ -275,13 +279,18 @@ class _ClaimPlanner:
 
         `split` is the worker's `_deliveries`: rows become handler calls there, so
         spending the budget against its result is the only way the two cannot
-        disagree."""
+        disagree. It is handed the registrations this plan began with: a draw is
+        sized by its source's batch and charged to its source's resource, and
+        rows split by a registration made since would be neither — a batch of
+        four re-registered without one becomes four calls on a resource that
+        had room for one."""
         # The sources as they stood when this plan began. A handler registered
         # while a claim below is in flight replaces them (see rebuild), and
         # turning the order of the old ones into the new tuple would put a
         # source back that no longer exists — its names drawn twice per poll,
         # and without the resource they have since been given.
         sources = self._sources
+        regs = self._regs
         open_ = [src for src in sources if self._headroom(src, {}) != 0]
         # Keyed by source, in the order each was first served.
         drawn: dict[_ClaimSource, list[tuple[_Registration | None, list[Task]]]] = {}
@@ -301,7 +310,7 @@ class _ClaimPlanner:
             rows = await claim(list(src.names), src.batch * quota)
             if not rows:
                 return False
-            calls = split(rows)
+            calls = split(rows, regs)
             drawn.setdefault(src, []).extend(calls)
             left -= len(calls)
             if src.resource is not None:
@@ -698,7 +707,7 @@ class Worker:
                 await asyncio.gather(*running, return_exceptions=True)
 
     def _deliveries(
-        self, claimed: list[Task]
+        self, claimed: list[Task], regs: dict[str, _Registration]
     ) -> list[tuple[_Registration | None, list[Task]]]:
         """Split one claim into handler calls, each with the registration to run it.
 
@@ -711,14 +720,15 @@ class Worker:
 
         The registration rides along because this is where it was resolved;
         looking it up again at the call site would put "is this name batched" in
-        two places.
+        two places. It is resolved against the registrations the claim was
+        planned with, not the ones standing now — see `_ClaimPlanner.plan`.
         """
         by_name: dict[str, list[Task]] = defaultdict(list)
         for task in claimed:
             by_name[task.name].append(task)
         out: list[tuple[_Registration | None, list[Task]]] = []
         for name, group in by_name.items():
-            reg = self._handlers.get(name)
+            reg = regs.get(name)
             size = (reg.batch if reg else None) or 1
             out.extend((reg, group[i : i + size]) for i in range(0, len(group), size))
         return out

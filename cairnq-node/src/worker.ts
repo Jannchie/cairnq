@@ -168,6 +168,9 @@ class ClaimPlanner {
   /** In service order: the source that has gone longest without a draw comes
    * first — see plan(). */
   private sources: ClaimSource[] = [];
+  /** The registrations those sources were built from. A copy, replaced
+   * together with them, so a plan holds one consistent pair — see plan(). */
+  private regs: ReadonlyMap<string, Registration> = new Map();
   /** Calls holding units of each declared resource. */
   private readonly inFlight = new Map<string, number>();
 
@@ -185,6 +188,7 @@ class ClaimPlanner {
     }
     if (shared.length) sources.push({ names: shared, batch: 1 });
     this.sources = sources;
+    this.regs = new Map(handlers);
   }
 
   get empty(): boolean {
@@ -241,13 +245,20 @@ class ClaimPlanner {
    *
    * `split` is the worker's deliveries(): rows become handler calls there, so
    * spending the budget against its result is the only way the two cannot
-   * disagree.
+   * disagree. It is handed the registrations this plan began with: a draw is
+   * sized by its source's batch and charged to its source's resource, and
+   * rows split by a registration made since would be neither — a batch of
+   * four re-registered without one becomes four calls on a resource that
+   * had room for one.
    */
   async plan(
     free: number,
     claim: (names: string[] | null, limit: number) => Promise<Task[]>,
     heads: (names: string[]) => Promise<Map<string, number>>,
-    split: (rows: Task[]) => [Registration | undefined, Task[]][],
+    split: (
+      rows: Task[],
+      regs: ReadonlyMap<string, Registration>,
+    ) => [Registration | undefined, Task[]][],
   ): Promise<Draw[]> {
     // The sources as they stood when this plan began. A handler registered
     // while a claim below is in flight replaces them (see rebuild), and
@@ -255,6 +266,7 @@ class ClaimPlanner {
     // back that no longer exists — its names drawn twice per poll, and
     // without the resource they have since been given.
     const sources = this.sources;
+    const regs = this.regs;
     const none = new Map<string, number>();
     const open = sources.filter((src) => this.headroom(src, none) !== 0);
     // Keyed by source, in the order each was first served.
@@ -270,7 +282,7 @@ class ClaimPlanner {
     const draw = async (src: ClaimSource, quota: number): Promise<boolean> => {
       const rows = await claim(src.names, src.batch * quota);
       if (!rows.length) return false;
-      const calls = split(rows);
+      const calls = split(rows, regs);
       drawn.set(src, [...(drawn.get(src) ?? []), ...calls]);
       left -= calls.length;
       if (src.resource != null) {
@@ -562,8 +574,13 @@ export class Worker {
    *
    * The registration rides along because this is where it was resolved; looking
    * it up again at the call site would put "is this name batched" in two places.
+   * It is resolved against the registrations the claim was planned with, not
+   * the ones standing now — see ClaimPlanner.plan().
    */
-  private deliveries(claimed: Task[]): [Registration | undefined, Task[]][] {
+  private deliveries(
+    claimed: Task[],
+    regs: ReadonlyMap<string, Registration>,
+  ): [Registration | undefined, Task[]][] {
     const byName = new Map<string, Task[]>();
     for (const task of claimed) {
       const group = byName.get(task.name);
@@ -572,7 +589,7 @@ export class Worker {
     }
     const out: [Registration | undefined, Task[]][] = [];
     for (const [name, group] of byName) {
-      const reg = this.handlers.get(name);
+      const reg = regs.get(name);
       const size = reg?.batch ?? 1;
       for (let i = 0; i < group.length; i += size) out.push([reg, group.slice(i, i + size)]);
     }
@@ -618,7 +635,7 @@ export class Worker {
           // freed$ is armed, so a release landing from here on is not missed.
           { queues: this.queues, workerId: this.ownId, leaseMs, names: this.planner.openNames() },
           (claim, heads) =>
-            this.planner.plan(free, claim, heads, (rows) => this.deliveries(rows)),
+            this.planner.plan(free, claim, heads, (rows, regs) => this.deliveries(rows, regs)),
         );
       } catch (err) {
         // A claim can fail transiently (lock contention, a dropped connection).

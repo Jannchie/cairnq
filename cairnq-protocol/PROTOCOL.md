@@ -512,9 +512,10 @@ record. Consequences worth stating:
   probe's name filter, so work this worker cannot start right now does not open
   a transaction on every poll for the length of the call holding the resource.
   A handler may be registered while the worker runs: the draws are rebuilt from
-  the registrations, and a `batch` or `resource` given then binds the tasks
-  claimed from the next poll on — a task a claim already in flight took was
-  claimed under the registrations it started with.
+  the registrations, and a handler, `batch` or `resource` given then binds the
+  tasks claimed from the next poll on — a task a claim already in flight took
+  was claimed under the registrations that claim started with, and is split
+  into calls, charged to a resource and run by them.
 - A batch is **never padded**: a chunk goes to the handler at whatever size the
   claim produced. Waiting to fill one would trade latency for a batch size the
   backlog will supply on its own when it is large enough to matter.

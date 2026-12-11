@@ -435,6 +435,59 @@ describe("resources", () => {
     expect(peak).toBe(1);
   });
 
+  it("runs what a claim took under the registration it was drawn with", async () => {
+    // The draw was sized for one batch of four on a resource with room for
+    // one call. Split by a registration made while it was in flight — the
+    // same name, no batch — its rows became four calls on that resource.
+    let live = 0;
+    let peak = 0;
+    const hold = async () => {
+      peak = Math.max(peak, ++live);
+      await sleep(100);
+      live--;
+    };
+    let done = false;
+    class RegistersMidClaim extends SQLiteStore {
+      override async claimSession<T>(
+        input: Parameters<SQLiteStore["claimSession"]>[0],
+        plan: Parameters<SQLiteStore["claimSession"]>[1],
+      ): Promise<T | undefined> {
+        return super.claimSession(input, (claim, heads) =>
+          plan(async (names, limit) => {
+            const rows = await claim(names, limit);
+            if (rows.length && !done) {
+              done = true;
+              worker.task("render", { resource: "gpu" }, hold);
+            }
+            return rows;
+          }, heads),
+        ) as Promise<T | undefined>;
+      }
+    }
+    const worker = new Worker(new RegistersMidClaim(dbPath), ["default"], {
+      pollIntervalMs: 10,
+      concurrency: 4,
+      resources: { gpu: 1 },
+    });
+    const batches: number[] = [];
+    worker.task("render", { batch: 4, resource: "gpu" }, async (items) => {
+      batches.push(items.length);
+      await hold();
+    });
+
+    const ids = await submitMany("render", 6);
+    await worker.background(async () => {
+      await waitFor(() => allTerminal(client, ids), 5_000);
+    });
+    await worker.close();
+
+    expect(await allTerminal(client, ids)).toBe(true);
+    // The four the first claim took ran as the batch they were drawn as; the
+    // two left went one at a time to the handler registered since.
+    expect(batches).toEqual([4]);
+    expect(peak).toBe(1);
+  });
+
   it("rejects an undeclared resource at registration", () => {
     // A typo would otherwise read as an unbounded resource — silently removing
     // the ceiling the caller asked for, which is the whole point of the option.
