@@ -195,13 +195,15 @@ A worker **leases** a task rather than popping it:
 
   One case the attempt does not tell apart: `retry` with `reset_attempt` starts
   the count over, so attempt numbers are used a second time. A handler left
-  over from the first attempt 1 passes the check against the second if the
-  same worker claims the task again while that handler is still running and
-  its context has not been flagged — the task was recovered and failed for
-  good, then reset by hand, all inside one heartbeat interval of the worker
-  that lost it. The lease clock did not close that window either; a caller
-  that resets attempts on tasks whose handlers may still be alive should let
-  the lease lapse first.
+  over from an attempt before the reset passes the check against the attempt
+  of the same number after it, if the same worker claims the task again while
+  that handler is still running and its context has not been flagged — the
+  task ended without it (recovered and failed for good, or canceled), was
+  reset by hand and claimed again, all before that worker's next heartbeat,
+  which is what flags the old context. The lease clock did not close that
+  window either. A caller that resets attempts on tasks whose handlers may
+  still be alive should wait one heartbeat interval of that worker first — a
+  third of its lease.
 - **`:attempt` may be `NULL`, and then the check is `(running, worker_id)`
   alone.** That is for a caller that holds a task id and a worker id and nothing
   else — a test, an operator's script. An SDK's worker and task context MUST
