@@ -499,13 +499,17 @@ record. Consequences worth stating:
   own name, so a high-priority task in a batched name rides with the tasks
   next in line for that name, whatever their priority — one call's worth.
   The heads are read before the claims and not locked, so between workers
-  the order is as good as the read: a row another worker takes in between
-  costs this one a draw that comes back empty, never a wrong claim.
+  the order is as good as the read: when another worker takes a head in
+  between, this one's draw takes the next due row of that name instead —
+  whatever its priority — or comes back empty. One call out of order at
+  most, and never a task claimed twice.
 
   Between draws at the same priority, an SDK
   serving them in a fixed order lets the first name take the whole budget every
   poll and starves the rest behind its backlog, so both SDKs here serve the draw
-  that has gone longest without claiming a row first. Only a draw that claimed
+  that has gone longest without claiming a row first — longest since its last
+  call, so two names that share three free slots start A, B, A and then B, A,
+  B. Only a draw that claimed
   something gives up its place: one passed over because its resource was at
   capacity, or because nothing of its was queued, is still first when that
   changes. A draw waiting on a resource at capacity is also left out of the

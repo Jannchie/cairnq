@@ -64,6 +64,24 @@ async def test_names_at_one_priority_still_take_turns(backend):
     assert order == ["ingest", "query"] * 4
 
 
+async def test_names_take_turns_call_by_call_when_several_start_in_one_poll(backend):
+    """Three units, so a poll starts three calls: A, B, A. The turn then has to
+    pass to B — whoever was served last waits longest — and the next poll go
+    B, A, B. Ordered by who was served first instead, every poll began with A
+    again and A took two starts in three for as long as both had work."""
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, concurrency=3, resources={"gpu": 3})
+    order: list[str] = []
+    _recorder(worker, order, ("ingest", "query"), resource="gpu")
+
+    ids = [(await client.submit("ingest", {}, priority=3)).id for _ in range(6)]
+    ids += [(await client.submit("query", {}, priority=3)).id for _ in range(6)]
+    await _drain(client, ids, worker)
+
+    # However the twelve fall into polls, the starts alternate.
+    assert order == ["ingest", "query"] * 6
+
+
 async def test_priority_decides_between_names_sharing_only_the_worker_budget(backend):
     """No resource involved: two batched names and one call slot. The slot is
     what they compete for, and priority decides that too."""

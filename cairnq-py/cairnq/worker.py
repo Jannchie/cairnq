@@ -292,8 +292,16 @@ class _ClaimPlanner:
         sources = self._sources
         regs = self._regs
         open_ = [src for src in sources if self._headroom(src, {}) != 0]
-        # Keyed by source, in the order each was first served.
-        drawn: dict[_ClaimSource, list[tuple[_Registration | None, list[Task]]]] = {}
+        # One entry per draw, in the order they were made — which is the
+        # order the calls start in, so a source drawn twice does not have
+        # its second call start ahead of what was drawn between the two.
+        drawn: list[tuple[_ClaimSource, list[tuple[_Registration | None, list[Task]]]]] = []
+        # The sources that drew, least recently served first: a source drawn
+        # again moves to the back again. Kept by first service instead, two
+        # sources sharing three slots would go A, B, A on every poll and
+        # leave A at the front each time — two calls in three, for as long
+        # as both have work.
+        served: list[_ClaimSource] = []
         left = free
         # Resource units this poll has already drawn. `_in_flight` only moves
         # when a call is dispatched, which happens after this whole plan returns
@@ -311,7 +319,10 @@ class _ClaimPlanner:
             if not rows:
                 return False
             calls = split(rows, regs)
-            drawn.setdefault(src, []).extend(calls)
+            drawn.append((src, calls))
+            if src in served:
+                served.remove(src)
+            served.append(src)
             left -= len(calls)
             if src.resource is not None:
                 taken[src.resource] = taken.get(src.resource, 0) + len(calls)
@@ -357,12 +368,11 @@ class _ClaimPlanner:
                 await read([src])
                 if src in top:
                     line.append(src)
-        if drawn and self._sources is sources:
-            served = list(drawn)
+        if served and self._sources is sources:
             self._sources = (
                 tuple(s for s in self._sources if s not in served) + tuple(served)
             )
-        return list(drawn.items())
+        return drawn
 
     def _headroom(self, src: _ClaimSource, taken: dict[str, int]) -> int | None:
         """A source's own call ceiling for one poll, or None when only the

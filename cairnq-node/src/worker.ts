@@ -269,8 +269,16 @@ class ClaimPlanner {
     const regs = this.regs;
     const none = new Map<string, number>();
     const open = sources.filter((src) => this.headroom(src, none) !== 0);
-    // Keyed by source, in the order each was first served.
-    const drawn = new Map<ClaimSource, Draw["calls"]>();
+    // One entry per draw, in the order they were made — which is the order
+    // the calls start in, so a source drawn twice does not have its second
+    // call start ahead of what was drawn between the two.
+    const drawn: Draw[] = [];
+    // The sources that drew, least recently served first: a source drawn
+    // again moves to the back again. Kept by first service instead, two
+    // sources sharing three slots would go A, B, A on every poll and
+    // leave A at the front each time — two calls in three, for as long
+    // as both have work.
+    const served = new Set<ClaimSource>();
     let left = free;
     // Resource units this poll has already drawn. `inFlight` only moves when a
     // call is dispatched, which happens after this whole plan returns — so
@@ -283,7 +291,9 @@ class ClaimPlanner {
       const rows = await claim(src.names, src.batch * quota);
       if (!rows.length) return false;
       const calls = split(rows, regs);
-      drawn.set(src, [...(drawn.get(src) ?? []), ...calls]);
+      drawn.push({ src, calls });
+      served.delete(src);
+      served.add(src);
       left -= calls.length;
       if (src.resource != null) {
         taken.set(src.resource, (taken.get(src.resource) ?? 0) + calls.length);
@@ -324,11 +334,10 @@ class ClaimPlanner {
         if (top.has(src)) line.push(src);
       }
     }
-    if (drawn.size && this.sources === sources) {
-      const served = new Set(drawn.keys());
+    if (served.size && this.sources === sources) {
       this.sources = [...this.sources.filter((s) => !served.has(s)), ...served];
     }
-    return [...drawn].map(([src, calls]) => ({ src, calls }));
+    return drawn;
   }
 
   /** A source's own call ceiling for one poll, or undefined when only the

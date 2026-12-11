@@ -83,6 +83,25 @@ describeBackends("priority across names", (backend) => {
     expect(order).toEqual(Array.from({ length: 8 }, (_, i) => (i % 2 ? "query" : "ingest")));
   });
 
+  it("takes turns call by call when several start in one poll", async () => {
+    // Three units, so a poll starts three calls: A, B, A. The turn then has to
+    // pass to B — whoever was served last waits longest — and the next poll go
+    // B, A, B. Ordered by who was served first instead, every poll began with
+    // A again and A took two starts in three for as long as both had work.
+    const worker = backend.worker({ pollIntervalMs: 20, concurrency: 3, resources: { gpu: 3 } });
+    const order: string[] = [];
+    onGpu(worker, order, ["ingest", "query"]);
+
+    const ids = [
+      ...(await submitMany("ingest", 6, { priority: 3 })),
+      ...(await submitMany("query", 6, { priority: 3 })),
+    ];
+    await drain(ids, worker);
+
+    // However the twelve fall into polls, the starts alternate.
+    expect(order).toEqual(Array.from({ length: 12 }, (_, i) => (i % 2 ? "query" : "ingest")));
+  });
+
   it("decides between names that share only the worker's budget", async () => {
     // No resource involved: two batched names and one call slot. The slot is
     // what they compete for, and priority decides that too.

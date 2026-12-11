@@ -138,7 +138,7 @@ default `concurrency=1`. Size `concurrency` for how much work you want running a
 once and `batch` for what the downstream API wants — they no longer trade against
 each other. Each name draws its own quota from one claim, so a big `batch` on one
 name never starts extra calls for another, and a name with a deep backlog cannot
-starve the others.
+starve the others at its priority.
 
 **`priority` holds across names.** A task with a higher `priority` is claimed
 before a lower one whenever the same worker could run either — also when the two
