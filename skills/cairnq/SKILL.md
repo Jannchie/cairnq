@@ -227,7 +227,8 @@ operational.
 ## Waiting (`call` / `wait`)
 
 `call` returns the result on success, otherwise raises/throws `TaskFailed` (read
-`.code` / `.message` / `.retryable` / `.details`; raw envelope on `.error`),
+`.code` / `.message` / `.retryable` / `.details`; raw envelope on `.error`; the
+failed task's id on `.taskId` / `.task_id`),
 `TaskCanceled`, or `TaskTimeout` — on which **the task keeps running**.
 
 A timeout is a wait that ended, not work that was lost. Resume it with
