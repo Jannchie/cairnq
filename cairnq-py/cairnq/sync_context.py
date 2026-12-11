@@ -42,13 +42,22 @@ class SyncTaskContext:
     calling thread until the worker's loop has run them.
 
     `abort_event` is a `threading.Event` here: `ctx.abort_event.wait(timeout)`
-    is a sleep that a cancel request or a lost lease cuts short.
+    is a sleep that a cancel request or a lost lease cuts short. `lease_lost`
+    is still the async context's `asyncio.Event`, which a thread can read
+    (`lost_lease`) but not wait on.
 
     One kind of handler holds this context on the worker's loop rather than
     on a thread: a plain function that returns a coroutine, which the worker
     awaits. There every member reads as the async context's does — a method
     returns its coroutine, and `abort_event` is the `asyncio.Event` — since
     anything that blocked would block the loop that has to do the work.
+
+    A handler may also run a loop of its own on its thread (`asyncio.run`
+    inside the plain function). Code on that loop awaits the methods too:
+    each returns an awaitable that completes when the worker's loop has run
+    the call. `abort_event` stays the `threading.Event` there — the worker's
+    `asyncio.Event` belongs to another loop — so wait on it off the loop:
+    `await asyncio.to_thread(ctx.abort_event.wait, timeout)`.
     """
 
     def __init__(self, ctx: TaskContext, loop: asyncio.AbstractEventLoop):
@@ -115,7 +124,11 @@ class SyncTaskContext:
         return call
 
     def _run(self, coro: Coroutine[Any, Any, Any]) -> Any:
-        if self._on_loop():
+        try:
+            here: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            here = None
+        if here is self._loop:
             # On the worker's loop after all: a plain function that handed back a
             # coroutine, which the worker awaits on the loop with the context it
             # was called with. Blocking here would wait on the very thread that
@@ -128,6 +141,13 @@ class SyncTaskContext:
             # The loop has closed: the worker is gone and so is the store.
             coro.close()
             raise
+        if here is not None:
+            # On a loop of the handler's own (`asyncio.run` inside a plain
+            # function): the caller is a coroutine and awaits what it is given,
+            # as it did when a sync handler held the async context. The call
+            # still runs on the worker's loop, which owns the store; this is
+            # its outcome, awaitable from the loop that asked.
+            return asyncio.wrap_future(future)
         while True:
             try:
                 return future.result(timeout=_LOOP_CHECK_S)
@@ -139,6 +159,12 @@ class SyncTaskContext:
                     "the worker's event loop shut down while this call was running"
                 ) from None
             except concurrent.futures.TimeoutError:
+                if future.cancelled():
+                    # Cancelled by the loop in the instant after this wait
+                    # gave up: the same shutdown as above, read one line late.
+                    raise RuntimeError(
+                        "the worker's event loop shut down while this call was running"
+                    ) from None
                 if future.done():
                     # Either the call finished in the instant after this
                     # wait gave up, or the timeout is the call's own. Its

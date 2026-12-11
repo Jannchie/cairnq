@@ -170,6 +170,32 @@ async def test_a_plain_function_that_returns_a_coroutine_still_awaits_its_contex
     assert after.result == {"progress": 0.25, "canceled": False}
 
 
+async def test_a_sync_handler_running_a_loop_of_its_own_still_awaits_its_context(backend):
+    # `asyncio.run` inside a plain function: async code on the handler's
+    # thread, on a loop that is not the worker's. It awaits the context, as
+    # it did when a sync handler was handed the async one — a method that
+    # blocked and returned the task there raised "'Task' object can't be
+    # awaited".
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20)
+
+    async def work(ctx):
+        reported = await ctx.progress(0.25, "on its own loop")
+        return {"progress": reported.progress, "canceled": await ctx.canceled()}
+
+    @worker.task("job")
+    def job(ctx):
+        return asyncio.run(work(ctx))
+
+    task = await client.submit("job", {})
+    async with worker.background():
+        await wait_for(lambda: all_terminal(client, [task.id]), timeout_s=5.0)
+
+    after = await client.get(task.id)
+    assert after.error is None
+    assert after.result == {"progress": 0.25, "canceled": False}
+
+
 async def test_a_coroutine_a_plain_function_returned_waits_on_abort_without_stopping_the_loop(
     backend,
 ):
@@ -181,8 +207,12 @@ async def test_a_coroutine_a_plain_function_returned_waits_on_abort_without_stop
     seen: dict = {}
 
     async def work(ctx):
-        seen["event"] = type(ctx.abort_event)
-        await asyncio.wait_for(ctx.abort_event.wait(), 5)
+        event = ctx.abort_event
+        seen["event"] = type(event)
+        # Waited on only if it can be: the wrong kind would stop the loop,
+        # and this test with it, where it should fail.
+        if isinstance(event, asyncio.Event):
+            await asyncio.wait_for(event.wait(), 5)
         seen["cancel_requested"] = ctx.cancel_requested
 
     worker.task("job")(lambda ctx: work(ctx))
@@ -235,6 +265,42 @@ def test_a_call_that_finished_as_its_wait_gave_up_returns_its_result(monkeypatch
     sync = SyncTaskContext(_Ctx(), object())  # type: ignore[arg-type]
     assert sync.heartbeat() == "done"
     assert late.gave_up
+
+
+def test_a_call_cancelled_as_its_wait_gave_up_reads_as_the_loop_shutting_down(monkeypatch):
+    # The same instant, the other outcome: the loop cancelled the call on its
+    # way down. Reading its result there raised the future's CancelledError
+    # out of the handler's thread, which says the worker cancelled the call.
+    import concurrent.futures
+
+    class _Late(concurrent.futures.Future):
+        gave_up = False
+
+        def result(self, timeout=None):
+            if timeout is not None and not self.gave_up:
+                self.gave_up = True
+                raise concurrent.futures.TimeoutError
+            return super().result(timeout)
+
+    late = _Late()
+    late.cancel()
+
+    def submit(coro, loop):
+        coro.close()
+        return late
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+
+    class _Ctx:
+        def _on_abort(self, hook):
+            pass
+
+        async def heartbeat(self):
+            return "unused"
+
+    sync = SyncTaskContext(_Ctx(), object())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="shut down"):
+        sync.heartbeat()
 
 
 async def test_the_sync_context_has_every_public_member_and_none_of_them_is_a_coroutine(backend):

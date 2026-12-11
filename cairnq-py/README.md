@@ -123,6 +123,13 @@ def render(ctx, payload):
         ctx.progress((i + 1) / len(payload["frames"]))
 ```
 
+Two members differ in kind rather than in name. `abort_event` is a
+`threading.Event` there, so `ctx.abort_event.wait(timeout)` is an interruptible
+sleep. `lease_lost` is still the `asyncio.Event`: a thread can read it
+(`ctx.lost_lease`) but not wait on it. A plain function that runs a loop of its
+own (`asyncio.run(work(ctx))`) awaits the methods from that loop as an async
+handler would.
+
 ## Multi-host
 
 Same code, Postgres instead of the file — `CairnQ.postgres(dsn)` /
