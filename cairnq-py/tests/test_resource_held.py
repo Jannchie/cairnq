@@ -16,6 +16,7 @@ import asyncio
 import gc
 import threading
 import time
+import warnings
 
 from cairnq import Worker
 
@@ -217,17 +218,22 @@ async def test_what_an_abandoned_thread_returns_is_dropped_without_an_error(clie
         return rest()
 
     try:
-        await client.submit("render", {})
-        async with worker.background():
-            await asyncio.wait_for(entered.wait(), 5)
-        # Stopped, and the call given up, with the thread still in the handler.
-        assert not returned.is_set()
-        proceed.set()
-        await asyncio.to_thread(returned.wait, 5)
-        await asyncio.sleep(0.05)
-        # An exception nobody retrieved is reported when its task is collected.
-        gc.collect()
-        await asyncio.sleep(0)
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            await client.submit("render", {})
+            async with worker.background():
+                await asyncio.wait_for(entered.wait(), 5)
+            # Stopped, and the call given up, with the thread still in the handler.
+            assert not returned.is_set()
+            proceed.set()
+            assert await asyncio.to_thread(returned.wait, 5), "the thread never came back"
+            await asyncio.sleep(0.05)
+            # An exception nobody retrieved is reported when its task is
+            # collected, and so is a coroutine nobody awaited or closed.
+            gc.collect()
+            await asyncio.sleep(0)
+        unawaited = [str(w.message) for w in warned if "never awaited" in str(w.message)]
+        assert unawaited == []
     finally:
         loop.set_exception_handler(previous)
         await worker.close()
