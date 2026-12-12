@@ -502,7 +502,7 @@ record. Consequences worth stating:
   the order is as good as the read: when another worker takes a head in
   between, this one's draw takes the next due row of that name instead —
   whatever its priority — or comes back empty. One call out of order at
-  most, and never a task claimed twice.
+  most for each name in a poll, and never a task claimed twice.
 
   Between draws at the same priority, an SDK
   serving them in a fixed order lets the first name take the whole budget every
