@@ -49,7 +49,8 @@ export interface CallOptions extends SubmitOptions, WaitOptions {
    * Cancel the task when the wait times out, so work nobody is waiting for is
    * not run: a task still queued ends `canceled`, one already running is
    * asked to stop. The TaskTimeout is thrown either way, and its `task` is
-   * the task as the cancel left it. With a `key`, this cancels the task the
+   * the task as the cancel left it — or as it ended, if it settled just
+   * before the cancel. With a `key`, this cancels the task the
    * key resolved to — including one another caller's submit is sharing.
    */
   cancelOnTimeout?: boolean;
