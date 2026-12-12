@@ -218,6 +218,23 @@ def statement_params(sql: str) -> tuple[str, ...]:
 ClaimDraw = Callable[[list[str] | None, int], Awaitable[list[Task]]]
 
 
+class DoneWatch:
+    """A subscription to one task going terminal — see
+    `TaskStore.task_done_watch`. This one is for a store with no push channel:
+    nothing can be missed between waits, so `wait` is the store's plain sleep."""
+
+    def __init__(self, store: TaskStore, task_id: str) -> None:
+        self._store = store
+        self._task_id = task_id
+
+    async def wait(self, timeout_ms: int) -> None:
+        """Returns when the task may have gone terminal, or after `timeout_ms`."""
+        await self._store.task_done_wake(self._task_id, timeout_ms)
+
+    def close(self) -> None:
+        """Stop watching. Required: a watch may hold a registration until closed."""
+
+
 class TaskStore(ABC):
     #: Set by use_backpressure; None means submit is ungated.
     _gate: QueueDepthGate | None = None
@@ -338,11 +355,31 @@ class TaskStore(ABC):
         """Returns when `task_id` may have gone terminal (wait/call)."""
         await asyncio.sleep(timeout_ms / 1000)
 
+    def task_done_watch(self, task_id: str) -> DoneWatch:
+        """Start watching `task_id` for its terminal transition, ahead of the
+        first status read. The watch's `wait` is `task_done_wake` that also
+        returns at once when the transition was pushed since the previous `wait`
+        returned — which is when the caller was busy probing, the one moment a
+        wake-only API cannot cover. With no push channel there is nothing to
+        miss, and this is the plain sleep."""
+        return DoneWatch(self, task_id)
+
     # --------------------------------------------------------------- internals
     async def _owned_write(self, name: str, task_id: str, params: dict[str, Any]) -> Task:
         """An ownership-checked worker write (heartbeat/progress/succeed/complete/
-        fail). Each statement's WHERE pins worker_id + a live lease, so 0 rows back
-        means the lease was lost — every such write reports it the same way."""
+        fail). Each statement's WHERE pins the row to `running`, this worker and —
+        when the caller names one — this attempt, so 0 rows back means the task is
+        no longer this attempt's: recovered, re-claimed, or settled. Every such
+        write reports it the same way.
+
+        The lease's clock is not part of it. A lease that ran out but that nobody
+        has recovered still belongs to the attempt that held it, and refusing its
+        write would throw finished work away for a redelivery nobody asked for.
+        `attempt` is the fence that makes that safe: without it a handler left
+        over from an earlier attempt could write against a later one claimed
+        under the same worker id. TaskContext always passes it; it is optional on
+        the store so a caller driving it directly is not broken by its absence,
+        and gets the (running, worker) check alone."""
         rows = await self._fetch(name, params)
         if not rows:
             raise LostLease(task_id)
@@ -398,7 +435,7 @@ class TaskStore(ABC):
             )
         # After validation and before the first write: bad arguments should fail
         # now, not after waiting out a full queue.
-        if self._gate is not None:
+        if self._gate is not None and await self._gated_insert(queue, key, conflict):
             await self._gate.acquire(queue)
         task_id = new_id("task")
         ins = {
@@ -468,6 +505,30 @@ class TaskStore(ABC):
             rows = await fetch("insert_task", ins)
             await fetch("upsert_key", {"key": key, "task_id": task_id})
             return self._to_task(rows[0])
+
+    async def _gated_insert(self, queue: str, key: str | None, conflict: Conflict) -> bool:
+        """Whether this submit has to wait at the depth gate: only if the queue
+        is gated and the submit is going to add a row to it.
+
+        A keyed submit often adds nothing — `reuse` hands back the task already
+        under the key, `reject` raises — and making those wait out a full queue
+        charges a caller for depth it does not add: a de-duplicated resubmit
+        would block for `max_queue_wait_ms` and then raise QueueFull about a row
+        it was never going to insert. So the key is looked up first, with the
+        status-only read.
+
+        It is a hint, not the decision: the transaction in `submit` re-reads
+        under the key's lock and has the last word. If the task under the key
+        finishes or is purged in between, the insert that follows was not gated —
+        one row past a limit that is soft to begin with (see QueueDepthGate)."""
+        if self._gate is None or self._gate.limit_for(queue) is None:
+            return False
+        if key is None or conflict == "replace":
+            return True
+        current = await self.get_status_by_key(key)
+        if current is None:
+            return True
+        return conflict != "reject" and not _reusable(conflict, current.status)
 
     async def get(self, task_id: str) -> Task | None:
         return self._one(await self._fetch("get", {"id": task_id}))
@@ -748,13 +809,23 @@ class TaskStore(ABC):
 
             return await plan(claim)
 
-    async def heartbeat(self, *, task_id: str, worker_id: str, lease_ms: int = 30_000) -> Task:
+    async def heartbeat(
+        self, *, task_id: str, worker_id: str, lease_ms: int = 30_000, attempt: int | None = None
+    ) -> Task:
         return await self._owned_write(
-            "heartbeat", task_id, {"id": task_id, "worker_id": worker_id, "lease_ms": lease_ms}
+            "heartbeat",
+            task_id,
+            {"id": task_id, "worker_id": worker_id, "attempt": attempt, "lease_ms": lease_ms},
         )
 
     async def heartbeat_batch(
-        self, *, task_ids: list[str], worker_id: str, lease_ms: int = 30_000
+        self,
+        *,
+        task_ids: list[str],
+        worker_id: str,
+        lease_ms: int = 30_000,
+        #: The attempt each task is held on, parallel to `task_ids`.
+        attempts: list[int] | None = None,
     ) -> dict[str, bool]:
         """Renew several leases in one statement. Returns `{task_id: cancel
         requested}` for the tasks this worker still holds.
@@ -769,40 +840,67 @@ class TaskStore(ABC):
         would drag every payload back on every beat for the life of the call."""
         if not task_ids:
             return {}
+        if attempts is not None and len(attempts) != len(task_ids):
+            raise ValueError(
+                f"attempts must be parallel to task_ids: {len(attempts)} for {len(task_ids)}"
+            )
         rows = await self._fetch(
             "heartbeat_batch",
-            {"ids": list(task_ids), "worker_id": worker_id, "lease_ms": lease_ms},
+            {
+                "ids": list(task_ids),
+                "worker_id": worker_id,
+                "attempts": None if attempts is None else list(attempts),
+                "lease_ms": lease_ms,
+            },
         )
         return {r["id"]: r["cancel_requested_at_ms"] is not None for r in rows}
 
     async def progress(
-        self, *, task_id: str, worker_id: str, progress: float | None, message: str | None
+        self,
+        *,
+        task_id: str,
+        worker_id: str,
+        progress: float | None,
+        message: str | None,
+        attempt: int | None = None,
     ) -> Task:
         return await self._owned_write(
             "progress",
             task_id,
-            {"id": task_id, "worker_id": worker_id, "progress": progress, "message": message},
+            {
+                "id": task_id,
+                "worker_id": worker_id,
+                "attempt": attempt,
+                "progress": progress,
+                "message": message,
+            },
         )
 
-    async def succeed(self, *, task_id: str, worker_id: str, result: Any) -> Task:
+    async def succeed(
+        self, *, task_id: str, worker_id: str, result: Any, attempt: int | None = None
+    ) -> Task:
         return await self._owned_write(
             "succeed",
             task_id,
             {
                 "id": task_id,
                 "worker_id": worker_id,
+                "attempt": attempt,
                 "result": None if result is None else dump_json(result),
                 "message": None,
             },
         )
 
-    async def complete(self, *, task_id: str, worker_id: str, result: Any) -> Task:
+    async def complete(
+        self, *, task_id: str, worker_id: str, result: Any, attempt: int | None = None
+    ) -> Task:
         return await self._owned_write(
             "complete",
             task_id,
             {
                 "id": task_id,
                 "worker_id": worker_id,
+                "attempt": attempt,
                 "result": None if result is None else dump_json(result),
             },
         )
@@ -833,6 +931,7 @@ class TaskStore(ABC):
         task_id: str,
         worker_id: str,
         write: Callable[[Any], Awaitable[Any]],
+        attempt: int | None = None,
     ) -> tuple[Task, Any]:
         """`complete`, with the caller's own writes committed in the same
         transaction.
@@ -866,6 +965,7 @@ class TaskStore(ABC):
                 {
                     "id": task_id,
                     "worker_id": worker_id,
+                    "attempt": attempt,
                     "result": None if value is None else dump_json(value),
                 },
             )
@@ -883,6 +983,7 @@ class TaskStore(ABC):
         error: dict[str, Any],
         retryable: bool = True,
         delay_ms: int = 0,
+        attempt: int | None = None,
     ) -> Task:
         try:
             error_text = dump_json(error)
@@ -905,6 +1006,7 @@ class TaskStore(ABC):
             {
                 "id": task_id,
                 "worker_id": worker_id,
+                "attempt": attempt,
                 "error": error_text,
                 "retryable": retryable,
                 "delay_ms": delay_ms,

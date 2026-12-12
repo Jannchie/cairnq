@@ -24,6 +24,7 @@ export type { Task, TaskRef, TaskStatus, TerminalStatus } from "./models.js";
 export {
   CairnQError,
   AlreadyExists,
+  AlreadySettled,
   QueueFull,
   TaskTimeout,
   TaskFailed,

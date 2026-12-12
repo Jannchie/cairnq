@@ -1,5 +1,5 @@
 import { DEFAULT_RETRY_BACKOFF_MAX_MS, DEFAULT_RETRY_BACKOFF_MS, failDelayMs } from "./backoff.js";
-import { asEnvelope, type FailReason, LostLease } from "./errors.js";
+import { AlreadySettled, asEnvelope, type FailReason, LostLease } from "./errors.js";
 import { cancelRequested, type Task } from "./models.js";
 import type { SubmitOptions } from "./client.js";
 import type { TaskStore } from "./store/base.js";
@@ -61,6 +61,12 @@ export class TaskContext {
   get attempt(): number {
     return this.task.attempt;
   }
+  /** The attempts this task was submitted with. `attempt >= maxAttempts` is the
+   * last one — a retryable failure now is final. Compare with `>=`: a task
+   * retried by hand keeps counting, so its attempt can be past the number. */
+  get maxAttempts(): number {
+    return this.task.max_attempts;
+  }
   get metadata(): any {
     return this.task.metadata;
   }
@@ -88,9 +94,11 @@ export class TaskContext {
   }
 
   /**
-   * True once this worker has lost the task's lease — it expired and another
-   * worker reclaimed it. Nothing this handler writes will be recorded any more
-   * and the task is already running elsewhere, so a long handler should check
+   * True once this attempt has lost the task — its lease expired and the task was
+   * recovered, and possibly claimed again by another worker or by this one. A
+   * lease that merely ran out does not count: until someone recovers the task the
+   * attempt still owns it. Nothing this handler writes will be recorded any more
+   * and the task may already be running again, so a long handler should check
    * this (or `signal`) and bail out instead of continuing to do side effects.
    */
   get lostLease(): boolean {
@@ -129,10 +137,11 @@ export class TaskContext {
   /**
    * The half of the gate that asks only "is this attempt still mine?".
    *
-   * Checked locally, not just via the store's ownership check — after an
-   * abandoned (timed-out) attempt the same worker may re-claim this task under
-   * the same workerId, and a zombie handler's write would then pass ownership
-   * against the NEW attempt.
+   * Checked locally, not just via the store's ownership check. The store fences
+   * by attempt, so it refuses a zombie handler once the task has been claimed
+   * again — but an attempt the worker abandoned by itself (a timeout) is still
+   * the running attempt in the store until the worker's own failure write lands,
+   * and `submit` is not an owned write at all.
    *
    * `owned` layers the settled check on top for writes to this task; `submit`
    * takes this half alone, because a handler may legitimately settle a task and
@@ -150,9 +159,10 @@ export class TaskContext {
     // Settled: the task is terminal, so the statement would match no row and come
     // back as a lost lease — telling the handler "another worker took this" when
     // the truth is "you already finished it", and flipping lostLease on the way.
-    // Refuse here instead, without the round trip and without corrupting the
-    // lease state.
-    if (this.isSettled) throw new LostLease(this.task.id);
+    // Refuse here instead, without the round trip, without corrupting the lease
+    // state, and under its own name: a LostLease would also tell the worker to
+    // leave this task alone, which is right for a lease and wrong for this.
+    if (this.isSettled) throw new AlreadySettled(this.task.id);
     try {
       return this.observe(await write());
     } catch (err) {
@@ -166,6 +176,7 @@ export class TaskContext {
       this.store.progress({
         taskId: this.task.id,
         workerId: this.ownerId,
+        attempt: this.task.attempt,
         progress: value,
         message,
       }),
@@ -177,6 +188,7 @@ export class TaskContext {
       this.store.heartbeat({
         taskId: this.task.id,
         workerId: this.ownerId,
+        attempt: this.task.attempt,
         leaseMs: this.leaseMs,
       }),
     );
@@ -211,7 +223,12 @@ export class TaskContext {
   async succeed(result: unknown = null): Promise<Task | null> {
     if (this.isSettled) return null;
     const task = await this.owned(() =>
-      this.store.complete({ taskId: this.task.id, workerId: this.ownerId, result }),
+      this.store.complete({
+        taskId: this.task.id,
+        workerId: this.ownerId,
+        attempt: this.task.attempt,
+        result,
+      }),
     );
     this.markSettled();
     return task;
@@ -244,7 +261,7 @@ export class TaskContext {
     if (this.isSettled) return null;
     const task = await this.owned(async () => {
       const { task } = await this.store.completeIn<PgSession, T>(
-        { taskId: this.task.id, workerId: this.ownerId },
+        { taskId: this.task.id, workerId: this.ownerId, attempt: this.task.attempt },
         write,
       );
       return task;
@@ -269,6 +286,7 @@ export class TaskContext {
       this.store.fail({
         taskId: this.task.id,
         workerId: this.ownerId,
+        attempt: this.task.attempt,
         error: envelope,
         retryable,
         delayMs: failDelayMs(this.task.attempt, retryable, this.backoffMs, this.backoffMaxMs),

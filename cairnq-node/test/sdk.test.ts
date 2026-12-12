@@ -14,6 +14,7 @@ import {
   TaskTimeout,
   Worker,
 } from "../src/index.js";
+import { waitFor } from "./helpers.js";
 
 let dbPath: string;
 let client: CairnQ;
@@ -157,6 +158,73 @@ describe("client/worker", () => {
     expect(err.message).toBe("bad input");
     expect(err.retryable).toBe(false);
     expect(attempts).toEqual([1]); // failed permanently, not retried
+  });
+
+  it("names the failed task on TaskFailed, as TaskCanceled and TaskTimeout do", async () => {
+    const worker = Worker.sqlite(dbPath, { queues: ["default"], pollIntervalMs: 20 });
+    worker.task("bad", async () => {
+      throw new TaskError("bad input", { retryable: false });
+    });
+    const err = await worker
+      .background(() => client.call("bad", {}, { key: "bad:1", timeoutMs: 3000, pollMs: 20 }))
+      .catch((e) => e as TaskFailed);
+    expect(err).toBeInstanceOf(TaskFailed);
+    // The handle a caller needs to look the failure up or retry it.
+    expect(err.taskId).toBe((await client.getByKey("bad:1"))?.id);
+    // Built from a bare envelope there is no task to name.
+    expect(new TaskFailed({ message: "x" }).taskId).toBeNull();
+  });
+
+  it("tells a handler how many attempts its task has", async () => {
+    const worker = Worker.sqlite(dbPath, {
+      queues: ["default"],
+      pollIntervalMs: 20,
+      retryBackoffMs: 0,
+    });
+    const seen: Array<[number, number]> = [];
+    worker.task("flaky", async (ctx) => {
+      seen.push([ctx.attempt, ctx.maxAttempts]);
+      // What the value is for: knowing this attempt is the last one.
+      if (ctx.attempt < ctx.maxAttempts) throw new Error("boom");
+      return { ok: true };
+    });
+    const result = await worker.background(() =>
+      client.call("flaky", {}, { maxAttempts: 2, timeoutMs: 5000, pollMs: 20 }),
+    );
+    expect(result).toEqual({ ok: true });
+    expect(seen).toEqual([
+      [1, 2],
+      [2, 2],
+    ]);
+  });
+
+  it("runs an attempt past maxAttempts as the last one", async () => {
+    // A task retried by hand keeps its attempt count, so the attempt it runs
+    // as is past maxAttempts. That is why "is this the last one" is `>=`:
+    // read as `===` it would say no, and the failure is final all the same.
+    const worker = Worker.sqlite(dbPath, {
+      queues: ["default"],
+      pollIntervalMs: 20,
+      retryBackoffMs: 0,
+    });
+    const seen: Array<[number, number]> = [];
+    worker.task("flaky", async (ctx) => {
+      seen.push([ctx.attempt, ctx.maxAttempts]);
+      throw new Error("boom");
+    });
+    const failed = async (id: string) => (await client.get(id))?.status === "failed";
+
+    const task = await client.submit("flaky", {}, { maxAttempts: 1 });
+    await worker.background(async () => {
+      await waitFor(() => failed(task.id), 5_000);
+      expect((await client.retry(task.id))?.status).toBe("queued");
+      await waitFor(() => failed(task.id), 5_000);
+    });
+
+    expect(seen).toEqual([
+      [1, 1],
+      [2, 1],
+    ]);
   });
 
   it("registers a handler under its function name and defaults payload to {}", async () => {
