@@ -482,7 +482,9 @@ class TaskStore(ABC):
                 ):
                     # This one task, and waiting for its row: the sweep skips
                     # a row a worker is settling right now, which would read
-                    # back as queued.
+                    # back as queued. The depth gate let this submit through
+                    # as a reuse; the row it inserts takes the place of the
+                    # one settled here, so the queue is no deeper for it.
                     await fetch(
                         "expire_one",
                         {"id": existing[0]["task_id"], "expired_error": EXPIRED_ERROR_JSON},
