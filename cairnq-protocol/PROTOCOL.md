@@ -712,6 +712,14 @@ record. Consequences worth stating:
 - `max_run_ms` / `maxRunMs` bounds **the whole call**, and on expiry every context
   in it is flagged lease-lost before the leftovers are failed, so a handler that
   survives cancellation cannot settle any of them behind the worker's back.
+- A **`resource` unit follows the handler, not the call.** Abandoning a call (at
+  `max_run_ms`, or when a stop's grace period ends) frees its concurrency slot
+  immediately, but the handler's code may still be running — a thread cannot be
+  cancelled, and a promise cannot be stopped from outside. The unit it was
+  charged is refunded only when that code returns, so a resource of capacity 1
+  stays mutual exclusion across a timeout instead of admitting a second handler
+  beside the abandoned one. The cost is deliberate: a handler that never returns
+  keeps its unit for the life of the process.
 - A worker's **`concurrency` counts calls, not tasks**: a call carrying 256 tasks
   is one of them, so batch size is independent of it and `batch=256` fills at
   `concurrency=1`. Counting tasks instead welds the two together — a full batch
