@@ -242,13 +242,14 @@ class _ClaimPlanner:
 
     def __init__(self, capacities: dict[str, int]):
         self._capacities = capacities
+        #: In service order: the source that has gone longest without a draw
+        #: comes first — see plan().
         self._sources: tuple[_ClaimSource, ...] = ()
-        #: The union of names the claim probe spans.
-        self.names: list[str] = []
+        #: The registrations those sources were built from. A copy, replaced
+        #: together with them, so a plan holds one consistent pair — see plan().
+        self._regs: dict[str, _Registration] = {}
         #: Calls holding units of each declared resource.
         self._in_flight: dict[str, int] = {}
-        #: Rotates which source is offered the free budget first — see plan().
-        self._cursor = 0
 
     def rebuild(self, handlers: dict[str, _Registration]) -> None:
         """Rebuild the sources from the registrations. Called from register(),
@@ -263,22 +264,50 @@ class _ClaimPlanner:
         if shared:
             sources.append(_ClaimSource(tuple(shared), 1))
         self._sources = tuple(sources)
-        self.names = list(handlers)
+        self._regs = dict(handlers)
 
     @property
     def empty(self) -> bool:
         return not self._sources
 
+    def open_names(self) -> list[str]:
+        """The names a claim could take a row for right now: every source's,
+        less those waiting on a resource that is at capacity.
+
+        This is what the claim probe is filtered by, so a worker whose only
+        queued work is behind a full resource reads "nothing to claim" from one
+        statement instead of opening a transaction to draw zero rows from it.
+        Empty when every source is waiting — the probe then answers for expired
+        leases alone, which keeps recovery on its poll cadence however long the
+        resource stays held."""
+        return [
+            name
+            for src in self._sources
+            if self._headroom(src, {}) != 0
+            for name in src.names
+        ]
+
     async def plan(
         self,
         free: int,
         claim: Callable[[list[str] | None, int], Awaitable[list[Task]]],
-        split: Callable[[list[Task]], list[tuple["_Registration | None", list[Task]]]],
+        split: Callable[
+            [list[Task], "dict[str, _Registration]"],
+            list[tuple["_Registration | None", list[Task]]],
+        ],
     ) -> list[tuple[_ClaimSource, list[tuple["_Registration | None", list[Task]]]]]:
         """Draw up to `free` handler calls from one claim transaction.
 
-        Sources are served in rotating order — without rotating, the first source
-        would take every free slot and the rest would starve behind its backlog.
+        Sources are served least-recently-served first — in a fixed order the
+        first source would take every free slot and the rest would starve behind
+        its backlog. A source moves to the back only when a draw actually gave it
+        rows: one that was passed over, because its resource was full or nothing
+        of its was queued, keeps its place and is first in line when that
+        changes. Turning the order on every poll instead — which this used to do
+        — lets the polls that draw nothing decide whose turn it is, and with two
+        names on a capacity-1 resource they decide the same way every time: one
+        name is served until its backlog is gone and the other never runs.
+
         Each draw sizes itself from what the previous ones took, so a source with
         nothing queued costs nothing; that feedback is why this runs inside the
         claim transaction rather than dividing the budget up front. It must await
@@ -286,10 +315,11 @@ class _ClaimPlanner:
 
         `split` is the worker's `_deliveries`: rows become handler calls there, so
         spending the budget against its result is the only way the two cannot
-        disagree."""
-        cursor = self._cursor % len(self._sources)
-        order = self._sources[cursor:] + self._sources[:cursor]
-        self._cursor = (cursor + 1) % len(self._sources)
+        disagree. It is handed the registrations this plan began with: a draw is
+        sized by its source's batch and charged to its source's resource, and
+        rows split by a registration made since would be neither — a batch of
+        four re-registered without one becomes four calls on a resource that
+        had room for one."""
         drawn: list[tuple[_ClaimSource, list[tuple[_Registration | None, list[Task]]]]] = []
         left = free
         # Resource units this poll has already drawn. `_in_flight` only moves
@@ -297,7 +327,14 @@ class _ClaimPlanner:
         # — so without a local tally two sources sharing a resource would each
         # see its full ceiling and together overshoot it.
         taken: dict[str, int] = {}
-        for src in order:
+        # The sources as they stood when this plan began. A handler registered
+        # while a claim below is in flight replaces them (see rebuild), and
+        # turning the order of the old ones into the new tuple would put a
+        # source back that no longer exists — its names drawn twice per poll,
+        # and without the resource they have since been given.
+        sources = self._sources
+        regs = self._regs
+        for src in sources:
             if left <= 0:
                 break
             own = self._headroom(src, taken)
@@ -307,11 +344,16 @@ class _ClaimPlanner:
             rows = await claim(list(src.names), src.batch * quota)
             if not rows:
                 continue
-            calls = split(rows)
+            calls = split(rows, regs)
             drawn.append((src, calls))
             left -= len(calls)
             if src.resource is not None:
                 taken[src.resource] = taken.get(src.resource, 0) + len(calls)
+        if drawn and self._sources is sources:
+            served = [src for src, _ in drawn]
+            self._sources = (
+                tuple(s for s in self._sources if s not in served) + tuple(served)
+            )
         return drawn
 
     def _headroom(self, src: _ClaimSource, taken: dict[str, int]) -> int | None:
@@ -646,8 +688,12 @@ class Worker:
                         # Only what this worker can run. Queues do not partition
                         # work by task name, so another worker's tasks would
                         # otherwise be claimed here and failed for want of a
-                        # handler.
-                        names=self._planner.names,
+                        # handler. And of those, only what it can run *now*:
+                        # work behind a resource at capacity is not claimable
+                        # by this worker, so it must not be what opens the
+                        # transaction. Read after _freed is cleared, so a
+                        # release landing from here on is not missed.
+                        names=self._planner.open_names(),
                         plan=lambda claim, free=free: self._planner.plan(
                             free, claim, self._deliveries
                         ),
@@ -710,7 +756,7 @@ class Worker:
                 await asyncio.gather(*running, return_exceptions=True)
 
     def _deliveries(
-        self, claimed: list[Task]
+        self, claimed: list[Task], regs: dict[str, _Registration]
     ) -> list[tuple[_Registration | None, list[Task]]]:
         """Split one claim into handler calls, each with the registration to run it.
 
@@ -723,14 +769,15 @@ class Worker:
 
         The registration rides along because this is where it was resolved;
         looking it up again at the call site would put "is this name batched" in
-        two places.
+        two places. It is resolved against the registrations the claim was
+        planned with, not the ones standing now — see `_ClaimPlanner.plan`.
         """
         by_name: dict[str, list[Task]] = defaultdict(list)
         for task in claimed:
             by_name[task.name].append(task)
         out: list[tuple[_Registration | None, list[Task]]] = []
         for name, group in by_name.items():
-            reg = self._handlers.get(name)
+            reg = regs.get(name)
             size = (reg.batch if reg else None) or 1
             out.extend((reg, group[i : i + size]) for i in range(0, len(group), size))
         return out

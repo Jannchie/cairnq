@@ -308,7 +308,7 @@ export class TaskContext {
    * actually stop a zombie handler from repeating.
    */
   submit(name: string, payload?: unknown, opts?: SubmitOptions): Promise<Task>;
-  submit<P, R>(task: TaskDef<P, R>, payload?: P, opts?: SubmitOptions): Promise<Task>;
+  submit<P, R>(task: TaskDef<P, R>, payload?: P, opts?: SubmitOptions): Promise<Task<P, R>>;
   async submit(task: string | TaskDef, payload?: unknown, opts: SubmitOptions = {}): Promise<Task> {
     this.requireLease();
     return this.store.submit({
@@ -321,7 +321,21 @@ export class TaskContext {
     });
   }
 
-  async wait(taskId: string, opts: { timeoutMs?: number; pollMs?: number } = {}): Promise<Task> {
+  /** Wait for a task — by id, or the task `submit` returned, which keeps its
+   * payload and result types on the terminal task. */
+  wait<P = any, R = any>(
+    taskId: string,
+    opts?: { timeoutMs?: number; pollMs?: number },
+  ): Promise<Task<P, R>>;
+  wait<P, R>(
+    task: Task<P, R>,
+    opts?: { timeoutMs?: number; pollMs?: number },
+  ): Promise<Task<P, R>>;
+  async wait(
+    task: string | Task,
+    opts: { timeoutMs?: number; pollMs?: number } = {},
+  ): Promise<Task> {
+    const taskId = typeof task === "string" ? task : task.id;
     return pollWait(this.store, taskId, {
       timeoutMs: opts.timeoutMs ?? 30_000,
       pollMs: opts.pollMs,
