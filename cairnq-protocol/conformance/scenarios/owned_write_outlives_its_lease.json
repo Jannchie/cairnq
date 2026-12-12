@@ -1,0 +1,28 @@
+{
+  "name": "owned_write_outlives_its_lease",
+  "description": "Ownership is (running, worker_id, attempt), not the lease's clock: a lease that ran out and that nobody has recovered is still its attempt's. Every owned write from that attempt is accepted — a progress report, a result, a failure — and a heartbeat (single or batch) gives the lease a future again, so a later claim finds nothing to recover.",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 1 } }, "save": "a" },
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 2 } }, "save": "b" },
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 3 } }, "save": "c" },
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 4 } }, "save": "d" },
+
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 100, "limit": 10 }, "save": "cl", "expect": { "length": 4 } },
+    { "op": "sleep", "args": { "ms": 250 } },
+
+    { "op": "progress", "args": { "id": "$a.id", "worker_id": "w1", "attempt": 1, "progress": 0.5 } },
+    { "op": "complete", "args": { "id": "$a.id", "worker_id": "w1", "attempt": 1, "result": { "ok": true } } },
+    { "op": "get", "args": { "id": "$a.id" }, "expect": { "equals": { "status": "succeeded", "attempt": 1, "result": { "ok": true } } } },
+
+    { "op": "fail", "args": { "id": "$b.id", "worker_id": "w1", "attempt": 1, "error": { "message": "boom" }, "retryable": false } },
+    { "op": "get", "args": { "id": "$b.id" }, "expect": { "equals": { "status": "failed", "attempt": 1 } } },
+
+    { "op": "heartbeat", "args": { "id": "$c.id", "worker_id": "w1", "attempt": 1, "lease_ms": 5000 } },
+    { "op": "heartbeat_batch", "args": { "ids": ["$d.id"], "attempts": [1], "worker_id": "w1", "lease_ms": 5000 }, "expect": { "length": 1 } },
+
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w2", "lease_ms": 5000, "limit": 10 }, "expect": { "length": 0 } },
+    { "op": "get", "args": { "id": "$c.id" }, "save": "gc", "expect": { "equals": { "status": "running", "worker_id": "w1", "attempt": 1 } } },
+    { "op": "expect", "target": "$gc.lease_until_ms", "greaterThanRef": "$cl.0.lease_until_ms" },
+    { "op": "get", "args": { "id": "$d.id" }, "expect": { "equals": { "status": "running", "worker_id": "w1", "attempt": 1 } } }
+  ]
+}

@@ -316,7 +316,7 @@ export class CairnQ {
       throw err;
     }
     if (isSucceeded(final)) return final.result;
-    if (isFailed(final)) throw new TaskFailed(final.error);
+    if (isFailed(final)) throw new TaskFailed(final.error, final.id);
     throw new TaskCanceled(final.id);
   }
 }

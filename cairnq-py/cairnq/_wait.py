@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from ._ids import now_ms
 from .errors import TaskTimeout
 from .models import Task, TaskRef
-from .store.base import TaskStore
+from .store.base import DoneWatch, TaskStore
 
 DEFAULT_WAIT_TIMEOUT_MS = 30_000
 DEFAULT_POLL_MS = 100
@@ -49,7 +49,13 @@ async def _poll(
 
     `wake` is what the loop sleeps on between reads: a store with a push channel
     (Postgres) cuts it short when the task goes terminal, but the re-probe is the
-    source of truth either way, so a plain sleep is always a correct answer."""
+    source of truth either way, so a plain sleep is always a correct answer.
+
+    What `wake` must not do is start listening only once it is called. The probe
+    is a round trip, and a task that finishes during it has already sent its one
+    notification by the time the loop gets round to waiting — so both callers
+    hand in a wake backed by a watch opened *before* the probe it follows (see
+    TaskStore.task_done_watch)."""
     deadline = now_ms() + timeout_ms
     interval = poll_ms
     while True:
@@ -85,19 +91,24 @@ async def poll_wait(
 
     `poll_ms` is the *first* interval; it backs off towards `max_poll_ms`."""
 
-    async def wake(_ref: TaskRef | None, ms: int) -> None:
-        await store.task_done_wake(task_id, ms)
+    watch = store.task_done_watch(task_id)
 
-    return await _poll(
-        lambda: store.get_status(task_id),
-        lambda: store.get(task_id),
-        wake,
-        task_id,
-        None,
-        timeout_ms=timeout_ms,
-        poll_ms=poll_ms,
-        max_poll_ms=max_poll_ms,
-    )
+    async def wake(_ref: TaskRef | None, ms: int) -> None:
+        await watch.wait(ms)
+
+    try:
+        return await _poll(
+            lambda: store.get_status(task_id),
+            lambda: store.get(task_id),
+            wake,
+            task_id,
+            None,
+            timeout_ms=timeout_ms,
+            poll_ms=poll_ms,
+            max_poll_ms=max_poll_ms,
+        )
+    finally:
+        watch.close()
 
 
 async def poll_wait_by_key(
@@ -118,21 +129,36 @@ async def poll_wait_by_key(
     exist yet does.
 
     There is nothing to subscribe to before the key resolves, so those naps are
-    plain sleeps; once it resolves, the store's push channel applies as usual."""
+    plain sleeps. Once it resolves the task is watched like any other — but the
+    id only became known from a probe, so that probe ran unwatched: the first
+    wake after the key resolves (or repoints) opens the watch and returns at
+    once, and the re-probe that follows is the one taken with the watch in
+    place."""
+    watched: tuple[str, DoneWatch] | None = None
 
     async def wake(ref: TaskRef | None, ms: int) -> None:
+        nonlocal watched
+        if watched is not None and (ref is None or watched[0] != ref.id):
+            watched[1].close()
+            watched = None
         if ref is None:
             await asyncio.sleep(ms / 1000)
+        elif watched is None:
+            watched = (ref.id, store.task_done_watch(ref.id))
         else:
-            await store.task_done_wake(ref.id, ms)
+            await watched[1].wait(ms)
 
-    return await _poll(
-        lambda: store.get_status_by_key(key),
-        lambda: store.get_by_key(key),
-        wake,
-        key,
-        key,
-        timeout_ms=timeout_ms,
-        poll_ms=poll_ms,
-        max_poll_ms=max_poll_ms,
-    )
+    try:
+        return await _poll(
+            lambda: store.get_status_by_key(key),
+            lambda: store.get_by_key(key),
+            wake,
+            key,
+            key,
+            timeout_ms=timeout_ms,
+            poll_ms=poll_ms,
+            max_poll_ms=max_poll_ms,
+        )
+    finally:
+        if watched is not None:
+            watched[1].close()

@@ -48,7 +48,7 @@ function fakeExecutor(over: Partial<PgExecutor> = {}): Recorder {
       return [];
     },
     async exec(sql: string): Promise<void> {
-      calls.push(`exec:${sql.replace(/\s+/g, " ").trim().slice(0, 48)}`);
+      calls.push(`exec:${sql.replace(COMMENT_OR_SPACE, " ").trim().slice(0, 48)}`);
     },
   };
   rec.executor = {
@@ -74,11 +74,19 @@ describe("PostgresStore over an injected executor", () => {
     const store = new PostgresStore(rec.executor);
     await store.connect();
 
-    // The ledger table itself is created outside any transaction...
+    // The ledger table is created in a transaction of its own, behind the
+    // cold-start lock: `create table if not exists` is not safe to race, and the
+    // table lock below cannot cover a table that does not exist yet.
     const ledger = rec.calls.findIndex((c) =>
       c.includes("create table if not exists cairnq_migrations"),
     );
     expect(ledger).toBeGreaterThanOrEqual(0);
+    expect(rec.calls.slice(ledger - 2, ledger + 2)).toEqual([
+      "tx:begin",
+      expect.stringContaining("pg_advisory_xact_lock"),
+      expect.stringContaining("create table if not exists cairnq_migrations"),
+      "tx:commit",
+    ]);
     // ...and the split-brain check comes before it, while there is still nothing
     // of ours in this schema to find.
     expect(rec.calls.slice(0, ledger)).toContain("query:installations");
@@ -86,11 +94,12 @@ describe("PostgresStore over an injected executor", () => {
     // lock inside the transaction, two processes cold-starting together both see
     // a migration as unapplied and both run it.
     const begins = rec.calls.filter((c) => c === "tx:begin").length;
-    expect(begins).toBeGreaterThan(0);
+    expect(begins).toBeGreaterThan(1);
     expect(rec.calls.filter((c) => c === "tx:commit")).toHaveLength(begins);
-    expect(rec.calls.indexOf("tx:begin")).toBeGreaterThan(ledger);
-    const firstBegin = rec.calls.indexOf("tx:begin");
-    expect(rec.calls[firstBegin + 1]).toContain("lock table cairnq_migrations in exclusive mode");
+    const firstMigration = rec.calls.indexOf("tx:begin", ledger);
+    expect(rec.calls[firstMigration + 1]).toContain(
+      "lock table cairnq_migrations in exclusive mode",
+    );
   });
 
   it("never closes an executor it was handed", async () => {

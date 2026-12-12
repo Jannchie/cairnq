@@ -15,7 +15,9 @@
 --
 -- A plain CREATE INDEX holds writes to cairnq_task_keys for the length of the
 -- build. That table has one narrow row per key, so this is short where 0008's
--- rebuild of the claim indexes was not — but keyed submits do wait behind it.
+-- rebuild of the claim indexes was not — but keyed submits wait behind it, and
+-- so does whatever deletes a task (purge, retention), since the cascade writes
+-- this table.
 create index if not exists cairnq_task_keys_task_idx on cairnq_task_keys (task_id);
 
 update cairnq_meta set value = '11' where key = 'schema_version';
