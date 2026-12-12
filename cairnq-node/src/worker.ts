@@ -702,8 +702,17 @@ export class Worker {
           ctxs,
         );
       } catch (err) {
-        const outcome = this.outcomeOf(err, tasks[0].name);
-        if (outcome) await this.settleEach(ctxs, (c) => this.safeFail(c, outcome[0], outcome[1]));
+        const [envelope, retryable] = this.outcomeOf(err, tasks[0].name);
+        // A LostLease is about one task: the one whose write was refused, whose
+        // context is flagged by now. Recording anything more for that task
+        // would be refused too, so it is left alone — and it is the only one.
+        // The rest of a batch are not known to have lost theirs and are failed
+        // like the leftovers of any other thrown error (a write the store
+        // refuses in turn for one that has); leaving them as well, which this
+        // used to do, parked every one of them until its lease expired, with an
+        // attempt spent and nothing recorded as to why.
+        const left = err instanceof LostLease ? ctxs.filter((c) => !c.lostLease) : ctxs;
+        await this.settleEach(left, (c) => this.safeFail(c, envelope, retryable));
         return;
       }
       // A batch handler's return maps task id -> result; a single-task handler's
@@ -727,20 +736,14 @@ export class Worker {
   }
 
   /**
-   * How an attempt that ended badly is recorded: [envelope, retryable], or null
-   * when there is nothing to record.
+   * How an attempt that ended badly is recorded: [envelope, retryable].
    *
    * One classifier for both delivery modes, so a handler error cannot mean
-   * different things depending on how its task happened to be delivered. That
-   * includes LostLease, which is not an outcome at all: it means a write through
-   * this context was already rejected, so recording anything more would be
-   * rejected too. Both modes then leave the task alone — the single-task one has
-   * nothing else to do, and a batch lets its remaining tasks fall to lease expiry
-   * and redelivery rather than stamping them with a failure the handler never
-   * reported.
+   * different things depending on how its task happened to be delivered. A
+   * LostLease is classified like any other error; which tasks it is recorded
+   * *for* is the caller's decision — see runCall.
    */
-  private outcomeOf(err: unknown, name: string): [Record<string, unknown>, boolean] | null {
-    if (err instanceof LostLease) return null;
+  private outcomeOf(err: unknown, name: string): [Record<string, unknown>, boolean] {
     // Retryable, so backoff / maxAttempts / cancel-wins all apply exactly as for
     // a thrown error.
     if (err instanceof AttemptTimeout) return [timeoutEnvelope(name, err.maxRunMs), true];

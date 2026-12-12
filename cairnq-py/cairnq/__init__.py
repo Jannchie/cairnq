@@ -11,6 +11,7 @@ from .store.pg_executor import ListenUnavailable, PgExecutor, PgSession
 from .store.pg_pool import create_pool_executor
 from .errors import (
     AlreadyExists,
+    AlreadySettled,
     CairnQError,
     LostLease,
     ProtocolVersionMismatch,
@@ -54,6 +55,7 @@ __all__ = [
     "PostgresStore",
     "CairnQError",
     "AlreadyExists",
+    "AlreadySettled",
     "QueueFull",
     "TaskTimeout",
     "TaskFailed",

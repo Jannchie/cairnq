@@ -159,6 +159,22 @@ class LostLease(CairnQError):
         super().__init__(f"lost lease on task {task_id}")
 
 
+class AlreadySettled(CairnQError):
+    """A write through a TaskContext whose task this handler has already settled
+    — `progress()` or `heartbeat()` after `succeed()` / `fail()`.
+
+    Not a LostLease, which it used to be reported as: nobody took the task, the
+    handler finished it. The difference matters to a batch, where a lost lease
+    concerns one task and says nothing about its neighbours. Settling twice is
+    still a no-op and raises nothing."""
+
+    def __init__(self, task_id: str):
+        self.task_id = task_id
+        super().__init__(
+            f"task {task_id} is already settled; nothing more can be written to it"
+        )
+
+
 class ProtocolVersionMismatch(CairnQError):
     """The storage protocol major version is incompatible with this SDK."""
 

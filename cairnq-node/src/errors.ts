@@ -168,6 +168,22 @@ export class LostLease extends CairnQError {
   }
 }
 
+/**
+ * A write through a TaskContext whose task this handler has already settled —
+ * `progress()` or `heartbeat()` after `succeed()` / `fail()`.
+ *
+ * Not a LostLease, which it used to be reported as: nobody took the task, the
+ * handler finished it. The difference matters to a batch, where a lost lease
+ * concerns one task and says nothing about its neighbours. Settling twice is
+ * still a no-op and raises nothing.
+ */
+export class AlreadySettled extends CairnQError {
+  constructor(public taskId: string) {
+    super(`task ${taskId} is already settled; nothing more can be written to it`);
+    this.name = "AlreadySettled";
+  }
+}
+
 export class ProtocolVersionMismatch extends CairnQError {
   constructor(message: string) {
     super(message);

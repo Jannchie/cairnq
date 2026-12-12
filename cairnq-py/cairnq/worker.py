@@ -761,11 +761,24 @@ class Worker:
             try:
                 result = await self._attempt(lambda: _call(reg.fn, reg.is_async, *args), ctxs)
             except Exception as exc:
-                outcome = self._outcome_of(exc, tasks[0].name)
-                if outcome is not None:
-                    await self._settle_each(
-                        ctxs, lambda c: self._safe_fail(c, outcome[0], retryable=outcome[1])
-                    )
+                envelope, retryable = self._outcome_of(exc, tasks[0].name)
+                # A LostLease is about one task: the one whose write was
+                # refused, whose context is flagged by now. Recording anything
+                # more for that task would be refused too, so it is left alone
+                # — and it is the only one. The rest of a batch are not known
+                # to have lost theirs and are failed like the leftovers of any
+                # other raised error (a write the store refuses in turn for
+                # one that has); leaving them as well, which this used to do, parked
+                # every one of them until its lease expired, with an attempt
+                # spent and nothing recorded as to why.
+                left = (
+                    [c for c in ctxs if not c.lost_lease]
+                    if isinstance(exc, LostLease)
+                    else ctxs
+                )
+                await self._settle_each(
+                    left, lambda c: self._safe_fail(c, envelope, retryable=retryable)
+                )
                 return
             # A batch handler's return maps task id -> result; a single-task
             # handler's return *is* the result. Anything else a batch returns is
@@ -787,20 +800,13 @@ class Worker:
 
     def _outcome_of(
         self, exc: BaseException, name: str
-    ) -> tuple[dict[str, Any], bool] | None:
-        """How an attempt that ended badly is recorded: (envelope, retryable), or
-        None when there is nothing to record.
+    ) -> tuple[dict[str, Any], bool]:
+        """How an attempt that ended badly is recorded: (envelope, retryable).
 
         One classifier for both delivery modes, so a handler error cannot mean
-        different things depending on how its task happened to be delivered. That
-        includes `LostLease`, which is not an outcome at all: it means a write
-        through this context was already rejected, so recording anything more
-        would be rejected too. Both modes then leave the task alone — the
-        single-task one has nothing else to do, and a batch lets its remaining
-        tasks fall to lease expiry and redelivery rather than stamping them with
-        a failure the handler never reported."""
-        if isinstance(exc, LostLease):
-            return None
+        different things depending on how its task happened to be delivered. A
+        `LostLease` is classified like any other error; which tasks it is
+        recorded *for* is the caller's decision — see `_run_call`."""
         if isinstance(exc, _AttemptTimeout):
             # Retryable, so backoff / max_attempts / cancel-wins all apply
             # exactly as for a raised exception.

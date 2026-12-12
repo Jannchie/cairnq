@@ -1,5 +1,5 @@
 import { DEFAULT_RETRY_BACKOFF_MAX_MS, DEFAULT_RETRY_BACKOFF_MS, failDelayMs } from "./backoff.js";
-import { asEnvelope, type FailReason, LostLease } from "./errors.js";
+import { AlreadySettled, asEnvelope, type FailReason, LostLease } from "./errors.js";
 import { cancelRequested, type Task } from "./models.js";
 import type { SubmitOptions } from "./client.js";
 import type { TaskStore } from "./store/base.js";
@@ -150,9 +150,10 @@ export class TaskContext {
     // Settled: the task is terminal, so the statement would match no row and come
     // back as a lost lease — telling the handler "another worker took this" when
     // the truth is "you already finished it", and flipping lostLease on the way.
-    // Refuse here instead, without the round trip and without corrupting the
-    // lease state.
-    if (this.isSettled) throw new LostLease(this.task.id);
+    // Refuse here instead, without the round trip, without corrupting the lease
+    // state, and under its own name: a LostLease would also tell the worker to
+    // leave this task alone, which is right for a lease and wrong for this.
+    if (this.isSettled) throw new AlreadySettled(this.task.id);
     try {
       return this.observe(await write());
     } catch (err) {

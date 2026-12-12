@@ -95,7 +95,10 @@ retryably, a non-retryable `TaskError` fails them permanently. A returned
 you go with `await item.succeed(result)` / `await item.fail(reason,
 retryable=False)`; settling twice is a no-op, so keep no bookkeeping of your own.
 Everything stays per task — own lease, `attempt`, backoff, cancel flag — and one
-heartbeat covers the batch.
+heartbeat covers the batch. A `LostLease` raised through one item concerns that
+item alone: tasks whose lease is gone are left as they are, the rest are failed
+retryably like the leftovers of any other error. Writing to an item you already
+settled (`progress` after `succeed`) raises `AlreadySettled`, not `LostLease`.
 
 Each name draws its own claim quota, so `batch` and `concurrency` are independent:
 `batch=256` fills at the default `concurrency=1`.
