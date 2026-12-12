@@ -115,15 +115,21 @@ await tasks.hasWorker("long.job", { queue: "default" });
 await tasks.listWorkers();
 ```
 
-A handler that does real side effects should bail out when it loses its lease —
-the task is already running on another worker and nothing it writes is recorded:
+A handler that does real side effects should bail out when its work has become
+moot — it lost its lease (nothing it writes is recorded, and the task may be
+running again) or a cancel was requested (whatever it returns, the task ends
+`canceled`). `ctx.signal` aborts in both cases:
 
 ```ts
 worker.task("long.job", async (ctx) => {
-  const res = await fetch(url, { signal: ctx.signal }); // aborts on lease loss
-  if (ctx.lostLease || (await ctx.canceled())) return;
+  const res = await fetch(url, { signal: ctx.signal }); // aborts on lease loss or cancel
+  if (ctx.lostLease || ctx.cancelRequested) return;
 });
 ```
+
+`signal.reason` is a `LostLease` or a `TaskCanceled`. A cancel reaches the worker
+on its next heartbeat (a third of the lease); `await ctx.canceled()` asks the
+database at once.
 
 ## Multi-host
 

@@ -31,6 +31,7 @@ from .store.base import TaskStore
 from .store.pg_executor import PgExecutor
 from .store.postgres import PostgresStore
 from .store.sqlite import SQLiteStore
+from .sync_context import SyncTaskContext
 
 Handler = Callable[..., Any]
 # Where an error the worker recovered from came from.
@@ -166,8 +167,9 @@ async def _call(handler: Handler, is_async: bool, *args: Any) -> Any:
     The threads come from asyncio's default executor, which bounds how many sync
     handlers run at once independently of `concurrency`.
 
-    Two consequences worth knowing. A sync handler cannot await `ctx` (its methods
-    are coroutines), which was already true when it ran on the loop. And a thread
+    Two consequences worth knowing. A sync handler cannot await, so the context
+    it is handed is a `SyncTaskContext`: the same members, with methods that block
+    the handler's thread while the loop runs them. And a thread
     cannot be cancelled, so `max_run_ms` stops *waiting* for a sync handler
     without stopping the handler — the attempt is abandoned and the thread runs to
     completion.
@@ -912,10 +914,16 @@ class Worker:
         """
         ctxs = [self._context(t) for t in tasks]
         batched = reg.batch is not None
+        # What the handler is given: a sync handler runs on a thread, where it
+        # can use only the blocking face of a context.
+        given: list[Any] = ctxs
+        if not reg.is_async:
+            loop = asyncio.get_running_loop()
+            given = [SyncTaskContext(ctx, loop) for ctx in ctxs]
         if batched:
-            args: tuple[Any, ...] = (ctxs,)
+            args: tuple[Any, ...] = (given,)
         else:
-            args = (ctxs[0], tasks[0].payload) if reg.wants_payload else (ctxs[0],)
+            args = (given[0], tasks[0].payload) if reg.wants_payload else (given[0],)
         hb = asyncio.create_task(self._heartbeat_loop(ctxs))
         try:
             try:

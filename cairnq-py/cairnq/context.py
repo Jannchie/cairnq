@@ -47,6 +47,11 @@ class TaskContext:
         # leases — the bookkeeping every ack/nack-style handler otherwise has to
         # carry itself.
         self._settled = False
+        # Set when the handler's work has become moot — the lease was lost, or a
+        # cancel was requested — and the hooks to call, once, when that happens:
+        # how a context living on another thread is told without polling.
+        self._abort = asyncio.Event()
+        self._abort_hooks: list[Callable[[], None]] = []
 
     @property
     def task_id(self) -> str:
@@ -112,12 +117,16 @@ class TaskContext:
 
     @property
     def lease_lost(self) -> asyncio.Event:
-        """Set when the lease is lost. Await it to race a handler against it."""
+        """Deprecated: use `abort_event`, which is also set by a cancel request,
+        or the `lost_lease` flag. This one is set by lease loss alone, and being
+        an Event it is truthy whether set or not — `if ctx.lease_lost:` always
+        runs."""
         return self._lease_lost
 
     def _mark_lease_lost(self) -> None:
         """Internal: called by the worker when an owned write reports lease loss."""
         self._lease_lost.set()
+        self._fire_abort()
 
     def _mark_settled(self) -> None:
         """Internal: called by the worker when it finalizes this task itself, so
@@ -137,8 +146,9 @@ class TaskContext:
         without materializing a Task — the shared heartbeat, whose statement
         returns only the id and the cancel column precisely so it does not have
         to drag every payload back on every beat."""
-        if cancel_requested:
+        if cancel_requested and not self._cancel_seen:
             self._cancel_seen = True
+            self._fire_abort()
 
     def _require_lease(self) -> None:
         """The half of the gate that asks only "is this attempt still mine?".
@@ -196,16 +206,57 @@ class TaskContext:
             )
         )
 
+    @property
+    def cancel_requested(self) -> bool:
+        """True once a cancel request for this task has been seen — on a
+        heartbeat, on a write through this context, or by `canceled()`. A plain
+        read of what is already known, never a query, so it can lag the request
+        by up to a heartbeat (a third of the lease) and a sync handler on its own
+        thread can poll it."""
+        return self._cancel_seen
+
+    @property
+    def aborted(self) -> bool:
+        """True once the handler's work has become moot: the lease was lost, or a
+        cancel was requested. `lost_lease` and `cancel_requested` say which.
+        After a cancel, whatever the handler returns or raises, the task
+        finalizes as canceled."""
+        return self._abort.is_set()
+
+    @property
+    def abort_event(self) -> asyncio.Event:
+        """Set at the moment `aborted` turns true. Await `abort_event.wait()` to
+        race a handler's own work against it."""
+        return self._abort
+
+    def _fire_abort(self) -> None:
+        """Runs on the worker's loop, like everything that observes a cancel or a
+        lost lease, and fires once."""
+        if self._abort.is_set():
+            return
+        self._abort.set()
+        hooks, self._abort_hooks = self._abort_hooks, []
+        for hook in hooks:
+            hook()
+
+    def _on_abort(self, hook: Callable[[], None]) -> None:
+        """Internal: call `hook` when the context aborts — now, if it already
+        has. Must be called on the worker's loop."""
+        if self._abort.is_set():
+            hook()
+        else:
+            self._abort_hooks.append(hook)
+
     async def canceled(self) -> bool:
-        """Cooperative cancel check. Free once a heartbeat has already seen the
-        flag; otherwise reads the current row."""
+        """Cooperative cancel check that asks the database now, unless the
+        request has already been seen. `cancel_requested` / `abort_event` are the
+        same answer without the read, as of the last heartbeat."""
         if self._cancel_seen:
             return True
         task = await self._store.get(self._task.id)
         if task is None:
             return True
-        if task.cancel_requested:
-            self._cancel_seen = True
+        self._observe_cancel(task.cancel_requested)
         return self._cancel_seen or task.status == "canceled"
 
     # ------------------------------------------------------------- settlement

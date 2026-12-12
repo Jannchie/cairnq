@@ -122,17 +122,48 @@ def score(ctx, payload):
     return {"score": model.forward(payload["image"])}  # blocking, off the loop
 ```
 
-A handler that does real side effects should bail out when it loses its lease —
-the task is already running on another worker and nothing it writes is recorded:
+A handler that does real side effects should bail out when its work has become
+moot — it lost its lease (nothing it writes is recorded, and the task may be
+running again) or a cancel was requested (whatever it returns, the task ends
+`canceled`). `ctx.aborted` turns true in both cases, and `ctx.abort_event` is set:
 
 ```python
 @worker.task("long.job")
 async def long_job(ctx, payload):
     for chunk in chunks:
-        if ctx.lost_lease or await ctx.canceled():
+        if ctx.aborted:
             return
         await process(chunk)
 ```
+
+`ctx.lost_lease` and `ctx.cancel_requested` say which. A cancel reaches the
+worker on its next heartbeat (a third of the lease); `await ctx.canceled()` asks
+the database at once.
+
+A handler written as a plain `def` runs on a thread, so that blocking work does
+not stall the heartbeat. Its `ctx` is a `SyncTaskContext`: the same members, with
+methods that block instead of being awaited.
+
+```python
+@worker.task("render")
+def render(ctx, payload):
+    for i, frame in enumerate(payload["frames"]):
+        if ctx.cancel_requested:
+            return
+        draw(frame)                       # blocking work
+        ctx.progress((i + 1) / len(payload["frames"]))
+```
+
+Two members differ in kind rather than in name. `abort_event` is a
+`threading.Event` there, so `ctx.abort_event.wait(timeout)` is an interruptible
+sleep. `lease_lost` is still the `asyncio.Event`: a thread can read it
+(`ctx.lost_lease`) but not wait on it. A plain function that runs a loop of its
+own (`asyncio.run(work(ctx))`) awaits the methods from that loop as an async
+handler would — every one of them, `canceled()` included: called without
+`await` there, a method hands back an awaitable, which is always truthy. The
+call is already on its way to the worker by then, so unlike an async handler's
+un-awaited coroutine it does run; what is lost is its result, and an error it
+raises (a lost lease, say) is only logged by asyncio as never retrieved.
 
 ## Multi-host
 
