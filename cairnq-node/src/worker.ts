@@ -10,6 +10,7 @@ import {
 } from "./errors.js";
 import { newId } from "./ids.js";
 import { type Task } from "./models.js";
+import { startPresence } from "./presence.js";
 import { SQLiteStore } from "./store/sqlite.js";
 import { PostgresStore } from "./store/postgres.js";
 import type { PgExecutor } from "./store/pg-executor.js";
@@ -95,6 +96,15 @@ export interface WorkerOptions {
   concurrency?: number;
   leaseMs?: number;
   pollIntervalMs?: number;
+  /**
+   * How often the worker reports itself as running, with the queues it claims
+   * from and the names it handles — what `CairnQ.listWorkers` / `hasWorker`
+   * read, and what lets a timed-out wait say whether anyone was there to run
+   * the task. Default 15_000; a report stands for three intervals, so that is
+   * also how long a worker that died keeps being listed. 0 turns reporting off:
+   * the worker runs tasks all the same and is simply not listed.
+   */
+  presenceIntervalMs?: number;
   /** Base delay before re-running a failed attempt; doubles per attempt. 0 disables. */
   retryBackoffMs?: number;
   /** Ceiling for the doubling. */
@@ -135,8 +145,12 @@ export interface WorkerOptions {
    * that failed while finalizing a task. Without it these are silent: the run
    * loop carries on either way, so this is the only place an operator learns a
    * worker is limping. Must not throw.
+   *
+   * Phase `presence` is a report of this worker's presence that could not be
+   * written (see `presenceIntervalMs`): the next one retries, and no task
+   * depends on it.
    */
-  onError?: (err: unknown, info: { phase: ErrorPhase; taskId?: string }) => void;
+  onError?: (err: unknown, info: { phase: ErrorPhase | "presence"; taskId?: string }) => void;
 }
 
 /** Wait after a failed claim, so a broken database is not polled in a tight loop. */
@@ -178,13 +192,14 @@ const RELEASED = Symbol("cairnq.released");
  * instead of excluding it.
  */
 class ClaimPlanner {
+  /** In service order: the source that has gone longest without a draw comes
+   * first — see plan(). */
   private sources: ClaimSource[] = [];
-  /** The union of names the claim probe spans. */
-  names: string[] = [];
+  /** The registrations those sources were built from. A copy, replaced
+   * together with them, so a plan holds one consistent pair — see plan(). */
+  private regs: ReadonlyMap<string, Registration> = new Map();
   /** Calls holding units of each declared resource. */
   private readonly inFlight = new Map<string, number>();
-  /** Rotates which source is offered the free budget first — see plan(). */
-  private cursor = 0;
 
   constructor(private readonly capacities: Record<string, number>) {}
 
@@ -200,7 +215,7 @@ class ClaimPlanner {
     }
     if (shared.length) sources.push({ names: shared, batch: 1 });
     this.sources = sources;
-    this.names = [...handlers.keys()];
+    this.regs = new Map(handlers);
   }
 
   get empty(): boolean {
@@ -208,46 +223,146 @@ class ClaimPlanner {
   }
 
   /**
+   * The names a claim could take a row for right now: every source's, less
+   * those waiting on a resource that is at capacity. This is what the claim
+   * probe is filtered by, so a worker whose only queued work is behind a full
+   * resource reads "nothing to claim" from one statement instead of opening a
+   * transaction to draw zero rows from it. Empty when every source is waiting —
+   * the probe then answers for expired leases alone, which keeps recovery on
+   * its poll cadence however long the resource stays held.
+   */
+  openNames(): string[] {
+    const none = new Map<string, number>();
+    return this.sources.flatMap((src) => (this.headroom(src, none) === 0 ? [] : src.names));
+  }
+
+  /**
    * Draw up to `free` handler calls from one claim transaction.
    *
-   * Sources are served in rotating order — without rotating, the first source
-   * would take every free slot and the rest would starve behind its backlog.
+   * The source whose first due task has the highest priority draws first, so
+   * priority means the same thing across names that draw separately as it does
+   * inside one draw: a `query` at priority 10 is not made to take turns with a
+   * backlog of `ingest` at 0 for the GPU they share. `heads` is the one read
+   * that answers it, asked only when more than one source could draw — with a
+   * single source there is no order to decide — and a source it reports nothing
+   * due for is skipped rather than drawn empty.
+   *
+   * While sources compete, a draw is **one call**, and the head of the source
+   * that drew is read again before the next: a draw that took everything it
+   * had room for would carry the tasks behind its head along with it, and a
+   * `query` at 10 followed by a backlog at 0 would take both GPU units from an
+   * `ingest` at 5. The last source left with anything due has nobody to be
+   * compared with and takes the rest of the budget in one draw.
+   *
+   * Among sources at the same priority, least-recently-served goes first — in a
+   * fixed order the first source would take every free slot and the rest would
+   * starve behind its backlog. A source moves to the back only when a draw actually gave it rows:
+   * one that was passed over, because its resource was full or nothing of its
+   * was queued, keeps its place and is first in line when that changes. Turning
+   * the order on every poll instead — which this used to do — lets the polls
+   * that draw nothing decide whose turn it is, and with two names on a
+   * capacity-1 resource they decide the same way every time: one name is served
+   * until its backlog is gone and the other never runs.
+   *
    * Each draw sizes itself from what the previous ones took, so a source with
    * nothing queued costs nothing; that feedback is why this runs inside the
    * claim transaction rather than dividing the budget up front. It must await
-   * nothing but `claim` — the store holds the write lock while it runs.
+   * nothing but `claim` and `heads` — the store holds the write lock while it
+   * runs.
    *
    * `split` is the worker's deliveries(): rows become handler calls there, so
    * spending the budget against its result is the only way the two cannot
-   * disagree.
+   * disagree. It is handed the registrations this plan began with: a draw is
+   * sized by its source's batch and charged to its source's resource, and
+   * rows split by a registration made since would be neither — a batch of
+   * four re-registered without one becomes four calls on a resource that
+   * had room for one.
    */
   async plan(
     free: number,
     claim: (names: string[] | null, limit: number) => Promise<Task[]>,
-    split: (rows: Task[]) => [Registration | undefined, Task[]][],
+    heads: (names: string[]) => Promise<Map<string, number>>,
+    split: (
+      rows: Task[],
+      regs: ReadonlyMap<string, Registration>,
+    ) => [Registration | undefined, Task[]][],
   ): Promise<Draw[]> {
-    const cursor = this.cursor % this.sources.length;
-    const order = [...this.sources.slice(cursor), ...this.sources.slice(0, cursor)];
-    this.cursor = (cursor + 1) % this.sources.length;
+    // The sources as they stood when this plan began. A handler registered
+    // while a claim below is in flight replaces them (see rebuild), and
+    // turning the order of the old ones into the new list would put a source
+    // back that no longer exists — its names drawn twice per poll, and
+    // without the resource they have since been given.
+    const sources = this.sources;
+    const regs = this.regs;
+    const none = new Map<string, number>();
+    const open = sources.filter((src) => this.headroom(src, none) !== 0);
+    // One entry per draw, in the order they were made — which is the order
+    // the calls start in, so a source drawn twice does not have its second
+    // call start ahead of what was drawn between the two.
     const drawn: Draw[] = [];
+    // The sources that drew, least recently served first: a source drawn
+    // again moves to the back again. Kept by first service instead, two
+    // sources sharing three slots would go A, B, A on every poll and
+    // leave A at the front each time — two calls in three, for as long
+    // as both have work.
+    const served = new Set<ClaimSource>();
     let left = free;
     // Resource units this poll has already drawn. `inFlight` only moves when a
     // call is dispatched, which happens after this whole plan returns — so
     // without a local tally two sources sharing a resource would each see its
     // full ceiling and together overshoot it.
     const taken = new Map<string, number>();
-    for (const src of order) {
-      if (left <= 0) break;
-      const quota = Math.min(this.headroom(src, taken) ?? left, left);
-      if (quota <= 0) continue;
+    const quotaOf = (src: ClaimSource): number =>
+      Math.min(this.headroom(src, taken) ?? left, left);
+    const draw = async (src: ClaimSource, quota: number): Promise<boolean> => {
       const rows = await claim(src.names, src.batch * quota);
-      if (!rows.length) continue;
-      const calls = split(rows);
+      if (!rows.length) return false;
+      const calls = split(rows, regs);
       drawn.push({ src, calls });
+      served.delete(src);
+      served.add(src);
       left -= calls.length;
       if (src.resource != null) {
         taken.set(src.resource, (taken.get(src.resource) ?? 0) + calls.length);
       }
+      return true;
+    };
+    if (open.length === 1) {
+      await draw(open[0], quotaOf(open[0]));
+    } else if (open.length > 1) {
+      // The priority of each source's first due row; absent when it has none.
+      const top = new Map<ClaimSource, number>();
+      const read = async (sources: ClaimSource[]): Promise<void> => {
+        const head = await heads(sources.flatMap((src) => src.names));
+        for (const src of sources) {
+          const best = Math.max(...src.names.map((name) => head.get(name) ?? -Infinity));
+          if (best > -Infinity) top.set(src, best);
+          else top.delete(src);
+        }
+      };
+      await read(open);
+      // Least recently served first, and kept that way: a source that draws
+      // goes to the back, so sources at one priority take turns here too.
+      let line = open.filter((src) => top.has(src));
+      while (left > 0) {
+        let next: ClaimSource | undefined;
+        for (const src of line) {
+          if (quotaOf(src) <= 0) continue;
+          if (next === undefined || top.get(src)! > top.get(next)!) next = src;
+        }
+        if (next === undefined) break;
+        const src = next;
+        line = line.filter((other) => other !== src);
+        const contested = line.some((other) => quotaOf(other) > 0);
+        // Nothing came back: another worker took its rows since the read.
+        if (!(await draw(src, contested ? 1 : quotaOf(src)))) continue;
+        if (left <= 0 || !contested) continue;
+        await read([src]);
+        if (top.has(src)) line.push(src);
+      }
+    }
+    if (served.size && this.sources === sources) {
+      this.sources = [...this.sources.filter((s) => !served.has(s)), ...served];
     }
     return drawn;
   }
@@ -325,6 +440,14 @@ export class Worker {
   ) {
     if (opts.maxRunMs != null && opts.maxRunMs <= 0) {
       throw new Error(`maxRunMs must be > 0, got ${opts.maxRunMs}`);
+    }
+    const presenceMs = opts.presenceIntervalMs ?? 0;
+    // The ceiling is the longest delay a timer takes: past it Node fires
+    // after 1 ms instead, which would turn the report into a write loop.
+    if (!Number.isFinite(presenceMs) || presenceMs < 0 || presenceMs > 2_147_483_647) {
+      throw new Error(
+        `presenceIntervalMs must be between 0 and 2147483647, got ${opts.presenceIntervalMs}`,
+      );
     }
     for (const [resource, capacity] of Object.entries(opts.resources ?? {})) {
       if (!Number.isInteger(capacity) || capacity < 1) {
@@ -505,7 +628,7 @@ export class Worker {
     if (this.ownsStore) await this.close();
   }
 
-  private report(err: unknown, info: { phase: ErrorPhase; taskId?: string }): void {
+  private report(err: unknown, info: { phase: ErrorPhase | "presence"; taskId?: string }): void {
     try {
       this.opts.onError?.(err, info);
     } catch {
@@ -528,12 +651,22 @@ export class Worker {
     this.hasRun = true;
     this.active = true;
     await this.store.connect();
+    // Reported before the first claim, so a worker that is claiming is listed.
+    const presence = await startPresence(
+      this.store,
+      this.opts.presenceIntervalMs,
+      () => ({ workerId: this.ownId, queues: this.queues, names: [...this.handlers.keys()] }),
+      (err) => this.report(err, { phase: "presence" }),
+    );
     // The calls in flight — `concurrency` counts these, so the set's size is the
     // budget. How many tasks they carry is the batch sizes' business.
     const running = new Set<Promise<void>>();
     try {
       await this.loop(concurrency, leaseMs, running);
     } finally {
+      // Out of the loop means out of the claiming business: the worker stops
+      // being listed now, not once the calls it already has are done.
+      await presence?.stop();
       // Whatever ends the loop — stop(), or something unexpected out of the body
       // — nothing this worker started may outlive run(). serve() closes the store
       // as soon as run() settles, and a handler still holding the connection
@@ -558,8 +691,13 @@ export class Worker {
    *
    * The registration rides along because this is where it was resolved; looking
    * it up again at the call site would put "is this name batched" in two places.
+   * It is resolved against the registrations the claim was planned with, not
+   * the ones standing now — see ClaimPlanner.plan().
    */
-  private deliveries(claimed: Task[]): [Registration | undefined, Task[]][] {
+  private deliveries(
+    claimed: Task[],
+    regs: ReadonlyMap<string, Registration>,
+  ): [Registration | undefined, Task[]][] {
     const byName = new Map<string, Task[]>();
     for (const task of claimed) {
       const group = byName.get(task.name);
@@ -568,7 +706,7 @@ export class Worker {
     }
     const out: [Registration | undefined, Task[]][] = [];
     for (const [name, group] of byName) {
-      const reg = this.handlers.get(name);
+      const reg = regs.get(name);
       const size = reg?.batch ?? 1;
       for (let i = 0; i < group.length; i += size) out.push([reg, group.slice(i, i + size)]);
     }
@@ -609,9 +747,13 @@ export class Worker {
         drawn = await this.store.claimSession(
           // Only what this worker can run. Queues do not partition work by task
           // name, so another worker's tasks would otherwise be claimed here and
-          // failed for want of a handler.
-          { queues: this.queues, workerId: this.ownId, leaseMs, names: this.planner.names },
-          (claim) => this.planner.plan(free, claim, (rows) => this.deliveries(rows)),
+          // failed for want of a handler. And of those, only what it can run
+          // *now*: work behind a resource at capacity is not claimable by this
+          // worker, so it must not be what opens the transaction. Read after
+          // freed$ is armed, so a release landing from here on is not missed.
+          { queues: this.queues, workerId: this.ownId, leaseMs, names: this.planner.openNames() },
+          (claim, heads) =>
+            this.planner.plan(free, claim, heads, (rows, regs) => this.deliveries(rows, regs)),
         );
       } catch (err) {
         // A claim can fail transiently (lock contention, a dropped connection).

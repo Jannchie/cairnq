@@ -17,6 +17,7 @@ import {
   type TaskStatus,
 } from "../models.js";
 import { type BackpressureOptions, QueueDepthGate } from "../backpressure.js";
+import { rowToWorker, type WorkerInfo } from "../presence.js";
 
 /**
  * Whether `JSON.stringify` would write this object without its contents.
@@ -157,10 +158,14 @@ export type Conflict = (typeof CONFLICTS)[number];
  * the key as free again, while `reuse-succeeded` reads a succeeded task as a
  * cached result. Neither ever hands back a failed or canceled one, which would
  * poison the key for every later submit (see PROTOCOL.md "Key conflict").
+ *
+ * A running task whose cancellation has been requested is the same case one
+ * step earlier: cancel wins over every outcome, so it can only end `canceled`,
+ * and handing it back would give the caller a task that is already lost.
  */
-function reusable(conflict: Conflict, status: TaskStatus): boolean {
+function reusable(conflict: Conflict, status: TaskStatus, cancelRequested = false): boolean {
   if (conflict === "replace") return false;
-  if (!isTerminalStatus(status)) return true;
+  if (!isTerminalStatus(status)) return !cancelRequested;
   return conflict === "reuse-succeeded" && status === "succeeded";
 }
 
@@ -190,6 +195,15 @@ export interface SubmitInput {
   correlationId?: string | null;
   /** Run no earlier than this many ms from now. */
   delayMs?: number;
+  /** Fail the task as `expired` if no worker has started it this many ms from
+   * now. Counted from submit, like `delayMs`, so it must exceed it. */
+  expiresInMs?: number;
+}
+
+export interface CancelOptions {
+  /** Cancel only a task no worker has: a running one is left untouched and
+   * the call resolves null, decided in the same statement as the cancel. */
+  ifQueued?: boolean;
 }
 
 export interface ListInput {
@@ -198,6 +212,13 @@ export interface ListInput {
   name?: string | null;
   rootId?: string | null;
   correlationId?: string | null;
+  /**
+   * The cursor: only tasks older than this id — pass the id of the last task of
+   * the previous page to get the next one. Prefer it to `offset`, which reads
+   * and discards every row it skips and can repeat or miss a task when others
+   * are submitted between two pages.
+   */
+  beforeId?: string | null;
   limit?: number;
   offset?: number;
 }
@@ -252,6 +273,18 @@ export const LEASE_EXPIRED_ERROR_JSON = dumpJson(
   }),
 );
 
+/** What a queued task becomes when its `expiresInMs` passes unclaimed. Not
+ * retryable: the automatic retries are for attempts, and this task never got
+ * one in time. */
+export const EXPIRED_ERROR_JSON = dumpJson(
+  errorEnvelope({
+    type: "Expired",
+    code: "expired",
+    message: "task was not started before its deadline",
+    retryable: false,
+  }),
+);
+
 /** Strips SQL line comments, so a `:name` in a header comment isn't a parameter. */
 export const COMMENT = /--[^\n]*/g;
 /** A `:name` placeholder. The lookbehind spares Postgres `::type` casts. */
@@ -264,8 +297,13 @@ export const NAMED = /(?<!:):(\w+)/g;
  * parameter. claim's `(:names is null or name in (…))` deliberately does not
  * match: a list-valued filter is a different problem, and claim_one_name.sql is
  * its answer.
+ *
+ * `<` is accepted beside `=` for list's cursor, `(:before_id is null or id <
+ * :before_id)`: the same defect with a range in place of a point. Left in its
+ * optional form the cursor is checked against every row the scan passes instead
+ * of being where the scan starts.
  */
-const OPTIONAL_FILTER = /\(:(\w+)(?:::[\w[\]]+)? is null or (\S+) = :\1\)/g;
+const OPTIONAL_FILTER = /\(:(\w+)(?:::[\w[\]]+)? is null or (\S+) (=|<) :\1\)/g;
 
 // Statement text is loaded once at construction and never varies, so the parse is
 // memoized on it: every dialect's binding path runs on each query, and re-scanning
@@ -304,8 +342,8 @@ export function specialize(sql: string, params: Params): string {
   const key = active + "\u0000" + sql;
   let out = specialCache.get(key);
   if (out === undefined) {
-    out = sql.replace(OPTIONAL_FILTER, (whole, name: string, column: string) =>
-      params[name] != null ? `${column} = :${name}` : whole,
+    out = sql.replace(OPTIONAL_FILTER, (whole, name: string, column: string, op: string) =>
+      params[name] != null ? `${column} ${op} :${name}` : whole,
     );
     specialCache.set(key, out);
   }
@@ -514,6 +552,7 @@ export abstract class TaskStore {
       max_attempts: input.maxAttempts ?? 3,
       priority: input.priority ?? 0,
       delay_ms: input.delayMs ?? 0,
+      expires_in_ms: input.expiresInMs ?? null,
       parent_id: input.parentId ?? null,
       root_id: input.rootId ?? id,
       correlation_id: input.correlationId ?? null,
@@ -535,6 +574,13 @@ export abstract class TaskStore {
     if (input.delayMs != null && input.delayMs < 0) {
       throw new Error(`delayMs must be >= 0, got ${input.delayMs}`);
     }
+    // A deadline at or before the task's own start could never be met: the
+    // task would be submitted only to expire. That is a mistake, not a request.
+    if (input.expiresInMs != null && input.expiresInMs <= (input.delayMs ?? 0)) {
+      throw new Error(
+        `expiresInMs must be > delayMs (${input.delayMs ?? 0}), got ${input.expiresInMs}`,
+      );
+    }
     // After validation and before the first write: bad arguments should fail
     // now, not after waiting out a full queue. Reads the resolved queue, so the
     // gate cannot throttle one queue while the row lands on another.
@@ -555,16 +601,41 @@ export abstract class TaskStore {
         // takes no key lock) may have deleted it — cascading the key row away —
         // between our statements' snapshots. A vanished task means the key is
         // free after all, whatever the strategy.
-        const current = (await fetch("get", { id: existing[0].task_id }))[0];
+        let current = (await fetch("get", { id: existing[0].task_id }))[0];
+        // A queued task past its deadline is finished in every way but the
+        // row: no worker will run it, and the sweep that says so runs only
+        // when a worker polls. Settle it here, so the strategy decides on
+        // what the task is — reusing it would hand the caller a task that
+        // can only fail as expired, and replacing it would record a cancel
+        // nobody asked for.
+        if (
+          conflict !== "reject" &&
+          current?.status === "queued" &&
+          current.expires_at_ms != null
+        ) {
+          // This one task, and waiting for its row: the sweep skips a row a
+          // worker is settling right now, which would read back as queued.
+          // The depth gate let this submit through as a reuse; the row it
+          // inserts takes the place of the one settled here, so the queue
+          // is no deeper for it — unless the resubmit names another queue,
+          // which then gets one row the gate did not see (the limit is
+          // soft; see QueueDepthGate).
+          await fetch("expire_one", {
+            id: existing[0].task_id,
+            expired_error: EXPIRED_ERROR_JSON,
+          });
+          current = (await fetch("get", { id: existing[0].task_id }))[0];
+        }
         if (current) {
           if (conflict === "reject") throw new AlreadyExists(key);
-          if (reusable(conflict, current.status as TaskStatus)) return this.toTask(current);
+          const doomed = current.cancel_requested_at_ms != null;
+          if (reusable(conflict, current.status as TaskStatus, doomed)) return this.toTask(current);
           // The strategy declined the recorded task, so the key repoints to the
           // fresh one inserted below. Cancel only what is still live: a terminal
           // task has nothing to stop, and cancelling it would rewrite a settled
           // row (and hand a `canceled` back to whoever is waiting on it).
           if (!isTerminalStatus(current.status as TaskStatus)) {
-            await fetch("cancel", { id: existing[0].task_id });
+            await fetch("cancel", { id: existing[0].task_id, if_queued: false });
           }
         }
       }
@@ -582,7 +653,9 @@ export abstract class TaskStore {
    * under the key, `reject` raises — and making those wait out a full queue
    * charges a caller for depth it does not add: a de-duplicated resubmit would
    * block for `maxQueueWaitMs` and then raise QueueFull about a row it was never
-   * going to insert. So the key is looked up first, with the status-only read.
+   * going to insert. So the key is looked up first, with the status-only read
+   * — which carries the cancel request too, as a running task that has one is
+   * not handed back and the submit inserts after all.
    *
    * It is a hint, not the decision: the transaction in `submit` re-reads under
    * the key's lock and has the last word. If the task under the key finishes or
@@ -592,9 +665,10 @@ export abstract class TaskStore {
   private async gatedInsert(queue: string, key: string | null, conflict: Conflict): Promise<boolean> {
     if (this.gate?.limitFor(queue) == null) return false;
     if (key === null || conflict === "replace") return true;
-    const current = await this.getStatusByKey(key);
-    if (current === null) return true;
-    return conflict !== "reject" && !reusable(conflict, current.status);
+    const current = (await this.fetch("get_status_by_key", { key }))[0];
+    if (!current) return true;
+    const doomed = current.cancel_requested_at_ms != null;
+    return conflict !== "reject" && !reusable(conflict, current.status as TaskStatus, doomed);
   }
 
   async get(taskId: string): Promise<Task | null> {
@@ -617,6 +691,11 @@ export abstract class TaskStore {
     return TaskStore.oneRef(await this.fetch("get_status_by_key", { key }));
   }
 
+  /**
+   * Tasks matching the filters, newest first — by id, which is time-ordered.
+   * Page with `beforeId`: the id of the last task of one page is the cursor for
+   * the next.
+   */
   async list(input: ListInput = {}): Promise<Task[]> {
     // Validate up front, like submit's conflict guard: a typo'd status otherwise
     // matches nothing and returns [] indistinguishably from "no such tasks".
@@ -632,14 +711,29 @@ export abstract class TaskStore {
       name: input.name ?? null,
       root_id: input.rootId ?? null,
       correlation_id: input.correlationId ?? null,
+      before_id: input.beforeId ?? null,
       limit: input.limit ?? 100,
       offset: input.offset ?? 0,
     });
     return rows.map((r) => this.toTask(r));
   }
 
-  async cancel(taskId: string): Promise<Task | null> {
-    return this.one(await this.fetch("cancel", { id: taskId }));
+  /**
+   * Cancel a task: a queued one ends `canceled` at once, a running one is
+   * asked to stop. Resolves the task as the statement left it, or null if it
+   * was already terminal or does not exist.
+   *
+   * `ifQueued` cancels only a task no worker has. A running task is then left
+   * untouched and the call resolves null, so a non-null answer means the task
+   * is `canceled` and no handler is running it — which is not "never ran": a
+   * task waiting for a retry is queued too, with an attempt behind it. The
+   * check and the cancel are one statement; reading the status first and
+   * cancelling after leaves room for a claim in between.
+   */
+  async cancel(taskId: string, opts: CancelOptions = {}): Promise<Task | null> {
+    return this.one(
+      await this.fetch("cancel", { id: taskId, if_queued: opts.ifQueued ?? false }),
+    );
   }
 
   async retry(taskId: string, opts: { resetAttempt?: boolean } = {}): Promise<Task | null> {
@@ -648,8 +742,8 @@ export abstract class TaskStore {
     );
   }
 
-  async cancelByKey(key: string): Promise<Task | null> {
-    return this.byKey("cancel", key, {});
+  async cancelByKey(key: string, opts: CancelOptions = {}): Promise<Task | null> {
+    return this.byKey("cancel", key, { if_queued: opts.ifQueued ?? false });
   }
 
   async retryByKey(key: string, opts: { resetAttempt?: boolean } = {}): Promise<Task | null> {
@@ -739,6 +833,48 @@ export abstract class TaskStore {
     return out;
   }
 
+  /**
+   * The workers running right now, as each last reported itself: the queues it
+   * claims from and the task names it has handlers for. Oldest first.
+   *
+   * A worker is listed from its first report — made before its first claim —
+   * until it stops, or for a few report intervals after it dies. One on an SDK
+   * from before workers reported, or with reporting turned off, is never listed
+   * though it runs tasks all the same: an empty answer means nobody *reports*.
+   */
+  async listWorkers(): Promise<WorkerInfo[]> {
+    return (await this.fetch("list_workers", {})).map(rowToWorker);
+  }
+
+  /**
+   * Report a worker as alive for the next `ttlMs`, with what it serves. The
+   * worker's own beat calls this; see `Presence`.
+   */
+  async workerBeat(input: {
+    workerId: string;
+    queues: string[];
+    names: string[];
+    ttlMs: number;
+  }): Promise<WorkerInfo> {
+    const rows = await this.fetch("worker_beat", {
+      worker_id: input.workerId,
+      queues: input.queues,
+      names: input.names,
+      ttl_ms: input.ttlMs,
+    });
+    return rowToWorker(rows[0]);
+  }
+
+  /**
+   * Remove every worker whose last report has lapsed — and `workerId` as well,
+   * when given: a worker that is stopping, which should not linger until its
+   * last report runs out. Returns the ids removed.
+   */
+  async workerGone(workerId?: string): Promise<string[]> {
+    const rows = await this.fetch("worker_gone", { worker_id: workerId ?? null });
+    return rows.map((row) => row.worker_id as string);
+  }
+
   // ------------------------------------------------------------- worker side
   /**
    * Take up to `limit` claimable tasks. `names` restricts the claim to task names
@@ -781,7 +917,12 @@ export abstract class TaskStore {
    * with nothing queued is a slot left idle until the next poll.
    *
    * `plan` runs with the write lock held, so it must await nothing but that
-   * callback.
+   * callback and `heads`.
+   *
+   * `heads(names)` answers, for each of those names that has a due task, the
+   * priority of the first row a draw for it would take — what a caller drawing
+   * several names separately needs to decide which draw goes first. A name with
+   * nothing due is absent from the reply.
    *
    * `names` is the union `plan` might ask for, and it filters the probe's
    * queued-work arm. Lease recovery is deliberately NOT filtered by it — nor is
@@ -792,7 +933,10 @@ export abstract class TaskStore {
    */
   async claimSession<T>(
     input: { queues: string[]; workerId: string; leaseMs?: number; names: string[] | null },
-    plan: (claim: (names: string[] | null, limit: number) => Promise<Task[]>) => Promise<T>,
+    plan: (
+      claim: (names: string[] | null, limit: number) => Promise<Task[]>,
+      heads: (names: string[]) => Promise<Map<string, number>>,
+    ) => Promise<T>,
   ): Promise<T | undefined> {
     // A list-valued filter cannot be read in claim order, so the planner sorts
     // every claimable row to take LIMIT of them and the claim's cost grows with
@@ -809,14 +953,24 @@ export abstract class TaskStore {
       lease_ms: input.leaseMs ?? 30_000,
       limit: 1,
       lease_expired_error: LEASE_EXPIRED_ERROR_JSON,
+      expired_error: EXPIRED_ERROR_JSON,
     };
     // Before the probe: a push-channel store has to know what this caller waits
     // on from its FIRST claim, not from its first empty poll.
     this.registerWakeable?.(input.queues);
     if (!(await this.hasClaimableWork(base))) return undefined;
     return this.tx(async (fetch) => {
+      // Settle the queued tasks whose deadline has passed. The claims below
+      // skip such rows on their own, so this is about telling whoever waits,
+      // not about keeping the task from running.
+      await fetch("expire_queued", base);
       await fetch("recover_leases", base);
-      return plan(async (names, limit) => {
+      const heads = async (names: string[]): Promise<Map<string, number>> => {
+        if (!names.length) return new Map();
+        const rows = await fetch("claim_heads", { ...base, names });
+        return new Map(rows.map((r) => [r.name as string, Number(r.priority)]));
+      };
+      const claim = async (names: string[] | null, limit: number): Promise<Task[]> => {
         // A draw asking for nothing, or filtered to no names, claims nothing —
         // answer it here rather than spending a statement to learn that.
         if (limit <= 0 || names?.length === 0) return [];
@@ -835,7 +989,8 @@ export abstract class TaskStore {
           limit,
         });
         return rows.map((r) => this.toTask(r));
-      });
+      };
+      return plan(claim, heads);
     });
   }
 

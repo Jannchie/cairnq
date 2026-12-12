@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { JSON_COLUMNS, MS_COLUMNS, rowToTask } from "../src/models.js";
-import { findProtocolRoot } from "../src/sql.js";
+import { findProtocolRoot, loadMigrations } from "../src/sql.js";
 import { taskRow } from "./helpers.js";
 
 // Both backends are optional dependencies, and the point of that is wasted if
@@ -98,9 +98,21 @@ function columnsOfType(type: string): string[] {
   // they are not part of a Task row.
   const table = /create table if not exists cairnq_tasks \(([\s\S]*?)\n\);/.exec(ddl);
   if (!table) throw new Error("cannot find the cairnq_tasks DDL");
-  return [...table[1].matchAll(new RegExp(`^\\s*(\\w+)\\s+${type}\\b`, "gm"))].map(
+  const created = [...table[1].matchAll(new RegExp(`^\\s*(\\w+)\\s+${type}\\b`, "gm"))].map(
     (m) => m[1],
   );
+  // A later migration adds a column by ALTER rather than by editing 0001.
+  const added = loadMigrations("postgres").flatMap(({ sql }) =>
+    [
+      ...sql.matchAll(
+        new RegExp(
+          `alter table cairnq_tasks add column (?:if not exists )?(\\w+)\\s+${type}\\b`,
+          "g",
+        ),
+      ),
+    ].map((m) => m[1]),
+  );
+  return [...created, ...added];
 }
 
 // Which columns need normalizing is a fact about the SCHEMA, but rowToTask keeps

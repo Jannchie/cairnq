@@ -43,6 +43,10 @@ async def _exercise_every_operation(store: RecordingStore) -> None:
     await store.submit(name="job", payload={}, key="k", conflict="reuse")
     await store.submit(name="job", payload={}, key="k", conflict="reuse-succeeded")
     await store.submit(name="job", payload={}, key="k", conflict="replace")
+    # A key on a queued task with a deadline: the submit settles that one task
+    # first (expire_one), overdue or not.
+    await store.submit(name="job", payload={}, key="due", expires_in_ms=60_000)
+    await store.submit(name="job", payload={}, key="due", conflict="reuse")
     await store.get(task.id)
     await store.get_by_key("k")
     await store.get_status(task.id)
@@ -90,12 +94,27 @@ async def _exercise_every_operation(store: RecordingStore) -> None:
         queues=["default", "other"], names=["job"], worker_id=worker, lease_ms=5_000, limit=1
     )
 
+    # The read a worker orders its per-name draws by, which only a claim
+    # session's plan can reach.
+    await store.submit(name="job", payload={})
+    await store.claim_session(
+        queues=["default"],
+        worker_id=worker,
+        lease_ms=5_000,
+        names=["job"],
+        plan=lambda _claim, heads: heads(["job"]),
+    )
+
     await store.cancel(task.id)
     await store.retry(task.id, reset_attempt=False)
     await store.queue_depth("default", 10)
     # Both shapes: unfiltered, and the queue equality `specialize` rewrites.
     await store.stats()
     await store.stats("default")
+    # Worker presence: a table of its own, so no task has to be in any state.
+    await store.worker_beat(worker_id=worker, queues=["default"], names=["job"], ttl_ms=5_000)
+    await store.list_workers()
+    await store.worker_gone(worker)
     # Every filter combination: each picks a different statement, so calling one
     # shape would leave the other three unbound and unchecked.
     await store.purge(older_than_ms=0, limit=10)
@@ -149,6 +168,10 @@ def _derived(supplied: set[str]) -> set[str]:
         out.add("lease_until_ms")
     if "delay_ms" in supplied:
         out.add("run_at_ms")
+    if "expires_in_ms" in supplied:
+        out.add("expires_at_ms")
     if "older_than_ms" in supplied:
         out.add("before_ms")
+    if "ttl_ms" in supplied:
+        out.add("alive_until_ms")
     return out
