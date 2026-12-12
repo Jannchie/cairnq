@@ -35,6 +35,7 @@ around.
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 
 import pytest
@@ -97,6 +98,58 @@ def planned(tmp_path_factory):
     conn.close()
 
 
+def _copy_of(planned: sqlite3.Connection, path: str) -> sqlite3.Connection:
+    """A copy of `planned`'s database, opened. The rows are checkpointed into
+    the main file first: the database is in WAL mode, and a copy of the file
+    alone is the schema with whatever the log had not yet handed over missing
+    — every row and every statistic, when this was first written."""
+    source = planned.execute("pragma database_list").fetchone()[2]
+    planned.execute("pragma wal_checkpoint(truncate)").fetchall()
+    shutil.copyfile(source, path)
+    conn = sqlite3.connect(path)
+    rows = "select count(*) from cairnq_tasks"
+    assert conn.execute(rows).fetchone() == planned.execute(rows).fetchone()
+    assert conn.execute("select count(*) from sqlite_stat1").fetchone()[0] > 0
+    return conn
+
+
+@pytest.fixture(scope="module")
+def planned_blind(planned, tmp_path_factory):
+    """The same rows with no statistics at all — what the planner has on a
+    database nothing has analyzed yet, where it guesses a filter's selectivity
+    instead of reading it. A statement whose plan must not depend on the
+    planner's knowledge is asked through both."""
+    path = str(tmp_path_factory.mktemp("plans-blind") / "t.db")
+    conn = _copy_of(planned, path)
+    conn.execute("delete from sqlite_stat1")
+    conn.commit()
+    conn.close()
+    # Statistics are read when a connection loads the schema, so only a new
+    # connection plans without them.
+    conn = sqlite3.connect(path)
+    yield conn
+    conn.close()
+
+
+@pytest.fixture(scope="module")
+def planned_sparse_chains(planned, tmp_path_factory):
+    """The same rows with `correlation_id` as it is in use: NULL on nearly every
+    task, a value on the few that belong to a chain. The statistics average the
+    NULLs in, so the planner believes one value matches hundreds of rows and
+    prices the chain's index accordingly — the case `planned`, which gives
+    every row a value, cannot show."""
+    path = str(tmp_path_factory.mktemp("plans-sparse") / "t.db")
+    conn = _copy_of(planned, path)
+    conn.execute("update cairnq_tasks set correlation_id = null where rowid % 200 != 0")
+    conn.commit()
+    conn.execute("analyze")
+    conn.commit()
+    conn.close()
+    conn = sqlite3.connect(path)
+    yield conn
+    conn.close()
+
+
 def plan(conn: sqlite3.Connection, statement: str, params: dict) -> str:
     """The planner's own description of how it will run this statement — for the
     text the store would actually submit, which is `specialize`'s output and not
@@ -109,6 +162,7 @@ PURGE_BASE = {"before_ms": 10**12, "queue": None, "status": None, "name": None, 
 LIST_BASE = {
     "status": None, "queue": None, "name": None,
     "root_id": None, "correlation_id": None, "limit": 50, "offset": 0,
+    "before_id": None,
 }
 
 # Every filtered shape these two statements can be asked for, and the index it
@@ -124,7 +178,8 @@ FILTERED_CASES = [
     ("list", {"root_id": "r7"}, "cairnq_tasks_root_idx", LIST_BASE),
     ("list", {"correlation_id": "c7"}, "cairnq_tasks_correlation_idx", LIST_BASE),
     ("list", {"name": "job1"}, "cairnq_tasks_name_idx", LIST_BASE),
-    ("list", {"queue": "rpc"}, "cairnq_tasks_claim", LIST_BASE),
+    ("list", {"queue": "rpc"}, "cairnq_tasks_queue_id_idx", LIST_BASE),
+    ("list", {"status": "failed"}, "cairnq_tasks_status_id_idx", LIST_BASE),
 ]
 
 
@@ -139,6 +194,103 @@ def test_a_filtered_statement_reaches_its_index(planned, statement, filters, ind
     assert "SCAN cairnq_tasks" not in got, (
         f"{statement} {filters} reads the whole table, so the filter buys nothing: {got}"
     )
+
+
+#: The primary key's index — what `order by id` is read from.
+PRIMARY_KEY = "sqlite_autoindex_cairnq_tasks_1"
+
+
+def test_list_unfiltered_reads_newest_first_from_the_primary_key(planned):
+    """The first page of everything must cost its `limit`, not the table: read
+    in id order from the primary key, with no sort for LIMIT to wait behind.
+    Ordered by created_at_ms, which nothing indexes, this was a full sort."""
+    got = plan(planned, "list", LIST_BASE)
+    assert PRIMARY_KEY in got, got
+    assert "TEMP B-TREE" not in got, f"list now sorts instead of reading in order: {got}"
+
+
+def test_list_cursor_seeks_instead_of_walking_to_its_page(planned):
+    """A page after the first starts AT the cursor. In its optional form the
+    cursor is only a per-row check on a scan from the newest task down, which is
+    what `offset` cost and what the cursor exists to avoid."""
+    got = plan(planned, "list", {**LIST_BASE, "before_id": "id2000"})
+    assert f"{PRIMARY_KEY} (id<?)" in got, f"the cursor is no longer a range on the key: {got}"
+    assert "TEMP B-TREE" not in got, f"a cursor page now sorts: {got}"
+
+
+#: list's three attribute filters, and the index migration 0014 gives each:
+#: the filter's column, then the id the result is ordered by.
+LIST_ORDER_INDEXES = [
+    ("status", "failed", "cairnq_tasks_status_id_idx"),
+    ("queue", "rpc", "cairnq_tasks_queue_id_idx"),
+    ("name", "job1", "cairnq_tasks_name_idx"),
+]
+
+
+@pytest.mark.parametrize("statistics", ["current", "none"])
+@pytest.mark.parametrize(
+    "column,value,index", LIST_ORDER_INDEXES, ids=[c[0] for c in LIST_ORDER_INDEXES]
+)
+def test_list_reads_one_filter_in_order_from_its_own_index(
+    request, statistics, column, value, index
+):
+    """A list filtered by status, queue or name must cost its `limit` whether
+    the value is on every row or on ten, and whatever the planner knows.
+
+    With an index on the filter's column alone there were two plans, each
+    one pass over the table in its own bad case: read what the filter
+    matches and sort it (bad when it matches most rows), or walk the primary
+    key and discard what does not match (bad when it matches few). Which one
+    ran depended on the SQLite version and on its statistics — 3.45 walked
+    the key for a status one row in two thousand had. An index of (column,
+    id) leaves nothing to choose: the rows are found and already in order,
+    and a cursor is a range inside the filter's own entries."""
+    conn = request.getfixturevalue("planned" if statistics == "current" else "planned_blind")
+    first = plan(conn, "list", {**LIST_BASE, column: value})
+    assert f"{index} ({column}=?)" in first, first
+    assert "TEMP B-TREE" not in first, f"list by {column} sorts what it matched: {first}"
+
+    after = plan(conn, "list", {**LIST_BASE, column: value, "before_id": "id2000"})
+    assert f"{index} ({column}=? AND id<?)" in after, (
+        f"a cursor page by {column} no longer starts at the cursor: {after}"
+    )
+    assert "TEMP B-TREE" not in after, f"a cursor page by {column} sorts: {after}"
+
+
+@pytest.mark.parametrize(
+    "filters,index",
+    [({"root_id": "r7"}, "cairnq_tasks_root_idx"),
+     ({"correlation_id": "c7"}, "cairnq_tasks_correlation_idx")],
+    ids=["root_id", "correlation_id"],
+)
+def test_list_chain_query_keeps_its_index_under_a_cursor(planned, filters, index):
+    """A chain's tasks are a handful among everything: paging through them must
+    keep seeking the chain's index and sort that handful, not walk the primary
+    key filtering for them."""
+    got = plan(planned, "list", {**LIST_BASE, **filters, "before_id": "id2000"})
+    assert index in got, f"list {filters} with a cursor no longer reads {index}: {got}"
+
+
+def test_list_by_correlation_id_pages_inside_the_chain_when_most_tasks_have_none(
+    planned_sparse_chains,
+):
+    """Most tasks have no `correlation_id`, and the planner's average for the
+    column counts them: on an index of the column alone it took a chain for
+    thousands of rows and, given a cursor, walked the primary key filtering for
+    it instead — every task older than the cursor, for a page of a few. With
+    the id in the index the cursor is a range inside the chain's own entries,
+    and no estimate is involved."""
+    conn = planned_sparse_chains
+    index = "cairnq_tasks_correlation_idx"
+    first = plan(conn, "list", {**LIST_BASE, "correlation_id": "c0"})
+    assert f"{index} (correlation_id=?)" in first, first
+    assert "TEMP B-TREE" not in first, first
+
+    after = plan(conn, "list", {**LIST_BASE, "correlation_id": "c0", "before_id": "id2000"})
+    assert f"{index} (correlation_id=? AND id<?)" in after, (
+        f"a cursor page of a chain no longer starts at the cursor: {after}"
+    )
+    assert "TEMP B-TREE" not in after, after
 
 
 def test_purge_unfiltered_reads_in_completion_order(planned):

@@ -212,6 +212,13 @@ export interface ListInput {
   name?: string | null;
   rootId?: string | null;
   correlationId?: string | null;
+  /**
+   * The cursor: only tasks older than this id — pass the id of the last task of
+   * the previous page to get the next one. Prefer it to `offset`, which reads
+   * and discards every row it skips and can repeat or miss a task when others
+   * are submitted between two pages.
+   */
+  beforeId?: string | null;
   limit?: number;
   offset?: number;
 }
@@ -290,8 +297,13 @@ export const NAMED = /(?<!:):(\w+)/g;
  * parameter. claim's `(:names is null or name in (…))` deliberately does not
  * match: a list-valued filter is a different problem, and claim_one_name.sql is
  * its answer.
+ *
+ * `<` is accepted beside `=` for list's cursor, `(:before_id is null or id <
+ * :before_id)`: the same defect with a range in place of a point. Left in its
+ * optional form the cursor is checked against every row the scan passes instead
+ * of being where the scan starts.
  */
-const OPTIONAL_FILTER = /\(:(\w+)(?:::[\w[\]]+)? is null or (\S+) = :\1\)/g;
+const OPTIONAL_FILTER = /\(:(\w+)(?:::[\w[\]]+)? is null or (\S+) (=|<) :\1\)/g;
 
 // Statement text is loaded once at construction and never varies, so the parse is
 // memoized on it: every dialect's binding path runs on each query, and re-scanning
@@ -330,8 +342,8 @@ export function specialize(sql: string, params: Params): string {
   const key = active + "\u0000" + sql;
   let out = specialCache.get(key);
   if (out === undefined) {
-    out = sql.replace(OPTIONAL_FILTER, (whole, name: string, column: string) =>
-      params[name] != null ? `${column} = :${name}` : whole,
+    out = sql.replace(OPTIONAL_FILTER, (whole, name: string, column: string, op: string) =>
+      params[name] != null ? `${column} ${op} :${name}` : whole,
     );
     specialCache.set(key, out);
   }
@@ -679,6 +691,11 @@ export abstract class TaskStore {
     return TaskStore.oneRef(await this.fetch("get_status_by_key", { key }));
   }
 
+  /**
+   * Tasks matching the filters, newest first — by id, which is time-ordered.
+   * Page with `beforeId`: the id of the last task of one page is the cursor for
+   * the next.
+   */
   async list(input: ListInput = {}): Promise<Task[]> {
     // Validate up front, like submit's conflict guard: a typo'd status otherwise
     // matches nothing and returns [] indistinguishably from "no such tasks".
@@ -694,6 +711,7 @@ export abstract class TaskStore {
       name: input.name ?? null,
       root_id: input.rootId ?? null,
       correlation_id: input.correlationId ?? null,
+      before_id: input.beforeId ?? null,
       limit: input.limit ?? 100,
       offset: input.offset ?? 0,
     });

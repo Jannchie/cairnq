@@ -131,8 +131,8 @@ A worker **leases** a task rather than popping it:
   SDK does that differently — see "Concurrency, limits & security"). Claim order is
   deterministic in both dialects: `priority desc, run_at_ms asc, id asc` — FIFO
   at millisecond granularity, with same-millisecond ties broken stably by the id
-  (its random half decides, not submit order). `list` breaks its
-  `created_at_ms desc` ties the same way.
+  (its random half decides, not submit order). `list` is ordered by the id
+  alone, newest first — see "Operations".
   - **By `run_at_ms`, not `created_at_ms`.** The two are the same number for a
     task that was never delayed or retried (`insert_task` sets
     `run_at_ms = now + delay`), so ordinary FIFO is unchanged; they differ only
@@ -528,6 +528,56 @@ removed.
 `name` gains nothing from any of this in `purge`: no index covers it, so it is a
 residual predicate whichever form it takes. The plans are pinned by tests rather
 than by these paragraphs (`test_query_plans.py`).
+
+**`list` returns tasks newest first, ordered by `id desc`.** An id is a ULID, so
+that is creation order to the millisecond — by the clock of the SDK that minted
+it, with tasks of one millisecond in the order their random halves sort — and it
+is the one order an index already holds: the primary key. The first page of an
+unfiltered `list` therefore costs its `limit`. Ordered by `created_at_ms`, which
+no index covers, it cost a sort of the whole table.
+
+Paging is by cursor. `before_id` restricts the result to tasks whose id sorts
+before it, so the id of the last task of one page is the cursor for the next,
+and an empty page is the end. The cursor is a position, not a reference: the
+task it names may have been purged since. Two things follow that `offset` cannot
+offer. A page costs the same wherever it is, being a seek to the cursor rather
+than a walk past everything before it; and tasks submitted while a caller pages
+do not move the pages still to come, because a new id sorts after every cursor
+handed out before its millisecond. (Within one millisecond the order of ids is
+random, so a task minted in the same millisecond as the cursor's can land on a
+later page; and an SDK whose clock runs behind mints ids that sort earlier
+than their arrival, so a task from one can land among pages already read.
+Nothing is skipped or returned twice either way.)
+`offset` is still accepted, alone or after a cursor, and still reads and
+discards what it skips.
+
+The cursor is an optional filter like the others and is specialized like them:
+supplied, `(:before_id is null or id < :before_id)` runs as `id < :before_id`.
+Left in its optional form it would be a per-row check on a scan from the newest
+task down — the walk the cursor exists to avoid.
+
+A filter keeps both properties. `status`, `queue` and `name` each have an index
+of the filter's column followed by the id (migration `0014`), so a `list` by
+one of them is found by the filter and is already in the order it is returned
+in: the first page costs its `limit` and a cursor page is a seek, whether the
+value is on every task or on ten, and whether or not the planner has statistics
+— pinned by test. `correlation_id` has the same kind of index for a different
+reason: most tasks have none, SQLite's average for the column counts the NULLs,
+and on that estimate a cursor page of a chain walked the primary key instead.
+`root_id` usually matches a handful of rows and every task has one; it keeps
+its one-column index, under a cursor too, and sorts what it matches — so a
+page of one root's tasks costs the size of that root's tree, which is felt
+when a single root fans out to tens of thousands of tasks.
+
+Several of `status`, `queue` and `name` together have no index of their own.
+The planner reads through one filter's index and checks the others row by row,
+or seeks a claim index and sorts what matched, and SQLite chooses by each
+column's average selectivity, not by the values asked for. A combination that
+is rare among the rows it reads through — `failed` tasks of a busy queue, read
+through the queue's index — costs a walk of that filter's rows: about 60 ms
+where the queue holds 67k of 200k tasks, and up to one pass over the table
+when the filter read through is `succeeded`. Postgres keeps counts per value
+and can read through the rarer filter.
 
 `get_status` / `get_status_by_key` are the **status-only probes** behind the wait
 loop: `id` and `status` alone, because a waiting caller asks nothing but "is it
@@ -1006,7 +1056,7 @@ contract that an existing SDK could get wrong.
 
 Ordinals are **one sequence shared by both dialects**, so a dialect may have no
 file at an ordinal — `0003` is the Postgres-only LISTEN/NOTIFY trigger, and SQLite
-goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012, 0013. A migration that closes an ordinal sets
+goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012, 0013, 0014. A migration that closes an ordinal sets
 `schema_version` to it in *every* dialect it ships in, so the two never report
 different numbers for the same schema. (`0003` predates this rule and sets nothing, which is why both dialects
 read 2 until 0004 takes them to 4.)

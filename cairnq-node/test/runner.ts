@@ -118,6 +118,7 @@ export class Runner {
           name: a.name,
           rootId: a.root_id,
           correlationId: a.correlation_id,
+          beforeId: a.before_id,
           limit: a.limit,
           offset: a.offset,
         });

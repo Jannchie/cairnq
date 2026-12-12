@@ -174,15 +174,27 @@ class CairnQ:
         name: str | None = None,
         root_id: str | None = None,
         correlation_id: str | None = None,
+        before_id: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Task]:
+        """Tasks matching the filters, newest first. Page through them with
+        `before_id` — the id of the last task of one page — rather than
+        `offset`, which reads and discards every row it skips and can repeat or
+        miss a task when others are submitted between two pages::
+
+            page = await tasks.list(status="failed")
+            while page:
+                ...
+                page = await tasks.list(status="failed", before_id=page[-1].id)
+        """
         return await self._store.list(
             status=status,
             queue=queue,
             name=name,
             root_id=root_id,
             correlation_id=correlation_id,
+            before_id=before_id,
             limit=limit,
             offset=offset,
         )

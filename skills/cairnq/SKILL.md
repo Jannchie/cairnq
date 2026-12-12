@@ -179,7 +179,10 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   cancel (`canceled`, or `running` with a cancel requested; a task that
   settled just before the cancel is carried as it ended).
 - **`list`:** `status`, `queue`, `name`, `rootId`, `correlationId`, `limit` (100),
-  `offset`.
+  `beforeId`. Newest first. Page by passing the last task's id as `beforeId` /
+  `before_id` until a page comes back empty — not with `offset`, which still
+  works but reads everything it skips and repeats rows when tasks arrive between
+  two pages.
 - **`retry(id, {resetAttempt: true})`** restarts from attempt 0 rather than
   spending the remaining `maxAttempts` budget.
 - **`retention`** on the client sweeps terminal tasks on a schedule for as long

@@ -191,6 +191,16 @@ export class CairnQ {
     return this._store.getStatusByKey(key);
   }
 
+  /**
+   * Tasks matching the filters, newest first. Page through them with
+   * `beforeId` — the id of the last task of one page — rather than `offset`:
+   *
+   *     let page = await tasks.list({ status: "failed" });
+   *     while (page.length) {
+   *       ...
+   *       page = await tasks.list({ status: "failed", beforeId: page.at(-1)!.id });
+   *     }
+   */
   list(input?: ListInput): Promise<Task[]> {
     return this._store.list(input);
   }

@@ -160,13 +160,20 @@ NAMED = re.compile(r"(?<!:):(\w+)")
 # parameter. claim's `(:names is null or name in (…))` deliberately does not
 # match: a list-valued filter is a different problem, and claim_one_name.sql is
 # its answer.
-OPTIONAL_FILTER = re.compile(r"\(:(\w+)(?:::[\w\[\]]+)? is null or (\S+) = :\1\)")
+#
+# `<` is accepted beside `=` for list's cursor, `(:before_id is null or id <
+# :before_id)`: the same defect with a range in place of a point. Left in its
+# optional form the cursor is checked against every row the scan passes instead
+# of being where the scan starts.
+OPTIONAL_FILTER = re.compile(r"\(:(\w+)(?:::[\w\[\]]+)? is null or (\S+) (=|<) :\1\)")
 
 
 @lru_cache(maxsize=None)
 def _specialized(sql: str, active: frozenset[str]) -> str:
     return OPTIONAL_FILTER.sub(
-        lambda m: f"{m.group(2)} = :{m.group(1)}" if m.group(1) in active else m.group(0),
+        lambda m: (
+            f"{m.group(2)} {m.group(3)} :{m.group(1)}" if m.group(1) in active else m.group(0)
+        ),
         sql,
     )
 
@@ -192,7 +199,7 @@ def specialize(sql: str, params: dict[str, Any]) -> str:
     statement, reached within the first few calls and constant thereafter.
     """
     active = frozenset(
-        name for name, _ in OPTIONAL_FILTER.findall(sql) if params.get(name) is not None
+        m.group(1) for m in OPTIONAL_FILTER.finditer(sql) if params.get(m.group(1)) is not None
     )
     if not active:
         return sql
@@ -570,9 +577,13 @@ class TaskStore(ABC):
         name: str | None = None,
         root_id: str | None = None,
         correlation_id: str | None = None,
+        before_id: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[Task]:
+        """Tasks matching the filters, newest first — by id, which is
+        time-ordered. Page with `before_id`: the id of the last task of one page
+        is the cursor for the next."""
         # Validate up front, like submit's conflict guard: a typo'd status
         # otherwise matches nothing and returns [] indistinguishably from
         # "no such tasks".
@@ -588,6 +599,7 @@ class TaskStore(ABC):
                 "name": name,
                 "root_id": root_id,
                 "correlation_id": correlation_id,
+                "before_id": before_id,
                 "limit": limit,
                 "offset": offset,
             },

@@ -23,7 +23,18 @@ _EXPECTED_INDEXES = {
     "cairnq_task_keys_task_idx",
     # 0012: queued rows that carry a deadline.
     "cairnq_tasks_expiry_idx",
+    # 0014: list's filters, each followed by the id it orders by.
+    "cairnq_tasks_status_id_idx",
+    "cairnq_tasks_queue_id_idx",
 }
+
+
+def _index_columns(db_path: str, index: str) -> list[str]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return [r[2] for r in conn.execute(f"pragma index_info({index})")]
+    finally:
+        conn.close()
 
 
 def _index_names(db_path: str) -> set[str]:
@@ -56,7 +67,9 @@ async def test_applies_every_migration_to_a_fresh_database(db_path):
 
     assert applied == {name for name, _ in load_migrations("sqlite")}
     assert _EXPECTED_INDEXES <= _index_names(db_path)
-    assert _meta(db_path, "schema_version") == "13"
+    assert _index_columns(db_path, "cairnq_tasks_name_idx") == ["name", "id"]
+    assert _index_columns(db_path, "cairnq_tasks_correlation_idx") == ["correlation_id", "id"]
+    assert _meta(db_path, "schema_version") == "14"
 
 
 async def test_upgrades_a_database_left_at_an_older_migration(db_path):
@@ -78,6 +91,10 @@ async def test_upgrades_a_database_left_at_an_older_migration(db_path):
         conn.close()
 
     assert "cairnq_tasks_completed_idx" not in _index_names(db_path)
+    # 0001's indexes on one column alone, which 0014 rebuilds with the id
+    # behind it.
+    assert _index_columns(db_path, "cairnq_tasks_name_idx") == ["name"]
+    assert _index_columns(db_path, "cairnq_tasks_correlation_idx") == ["correlation_id"]
     assert _meta(db_path, "schema_version") == "1"
 
     client = CairnQ.sqlite(db_path)
@@ -85,7 +102,12 @@ async def test_upgrades_a_database_left_at_an_older_migration(db_path):
     try:
         # The later migrations ran, and the store is usable afterwards.
         assert _EXPECTED_INDEXES <= _index_names(db_path)
-        assert _meta(db_path, "schema_version") == "13"
+        assert _index_columns(db_path, "cairnq_tasks_name_idx") == ["name", "id"]
+        assert _index_columns(db_path, "cairnq_tasks_correlation_idx") == [
+            "correlation_id",
+            "id",
+        ]
+        assert _meta(db_path, "schema_version") == "14"
         # 0013: the worker table exists on an upgraded database too.
         assert await client.list_workers() == []
         task = await client.submit("job", {"v": 1})
