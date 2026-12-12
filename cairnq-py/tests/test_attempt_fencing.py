@@ -60,8 +60,12 @@ async def test_a_handler_left_over_from_an_earlier_attempt_cannot_finish_the_one
     backend, monkeypatch
 ):
     client = await backend.client()
+    # A lease long enough that the second attempt keeps it on a slow machine:
+    # its beats come every 200ms and it is lost only after 600ms without one.
+    # At 150ms a stall of a tenth of a second lost it, and the attempt after
+    # that one is nobody's to finish here.
     worker = backend.worker(
-        poll_interval_ms=20, concurrency=2, lease_ms=150, on_error=lambda *_: None
+        poll_interval_ms=20, concurrency=2, lease_ms=600, on_error=lambda *_: None
     )
     # Heartbeats fail until the second attempt starts — a database that was
     # briefly unreachable. The lease runs out under a handler that is still
