@@ -111,6 +111,10 @@ async def _exercise_every_operation(store: RecordingStore) -> None:
     # Both shapes: unfiltered, and the queue equality `specialize` rewrites.
     await store.stats()
     await store.stats("default")
+    # Worker presence: a table of its own, so no task has to be in any state.
+    await store.worker_beat(worker_id=worker, queues=["default"], names=["job"], ttl_ms=5_000)
+    await store.list_workers()
+    await store.worker_gone(worker)
     # Every filter combination: each picks a different statement, so calling one
     # shape would leave the other three unbound and unchecked.
     await store.purge(older_than_ms=0, limit=10)
@@ -162,4 +166,6 @@ def _derived(supplied: set[str]) -> set[str]:
         out.add("expires_at_ms")
     if "older_than_ms" in supplied:
         out.add("before_ms")
+    if "ttl_ms" in supplied:
+        out.add("alive_until_ms")
     return out

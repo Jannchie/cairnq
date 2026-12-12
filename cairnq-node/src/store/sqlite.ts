@@ -470,6 +470,9 @@ export class SQLiteStore extends TaskStore {
         case "before_ms":
           bound[name] = now - (params.older_than_ms as number);
           break;
+        case "alive_until_ms":
+          bound[name] = now + (params.ttl_ms as number);
+          break;
         case "queues":
         case "ids":
           // json_each needs a JSON array. Postgres binds the array itself as

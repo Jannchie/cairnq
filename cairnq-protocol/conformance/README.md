@@ -52,6 +52,11 @@ that came back as an array **in the order the ids were asked for** — a task th
 lost its lease is absent from it, making `length` read as "how many are still
 ours".
 
+Worker presence: `worker_beat` (`worker_id`, `queues`, `names`, `ttl_ms`; returns
+the worker's row), `worker_gone` (optional `worker_id`; returns an array of the
+ids removed), `list_workers` (returns an array of rows, oldest first) and
+`has_worker` (`name`, optional `queue`; returns a boolean).
+
 ### Expected errors
 
 A step may assert it throws: `"expectError": "AlreadyExists"`. When it does and a

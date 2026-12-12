@@ -17,6 +17,7 @@ import {
   type TaskStatus,
 } from "../models.js";
 import { type BackpressureOptions, QueueDepthGate } from "../backpressure.js";
+import { rowToWorker, type WorkerInfo } from "../presence.js";
 
 /**
  * Whether `JSON.stringify` would write this object without its contents.
@@ -812,6 +813,48 @@ export abstract class TaskStore {
       per[row.status as TaskStatus] = Number(row.count);
     }
     return out;
+  }
+
+  /**
+   * The workers running right now, as each last reported itself: the queues it
+   * claims from and the task names it has handlers for. Oldest first.
+   *
+   * A worker is listed from its first report — made before its first claim —
+   * until it stops, or for a few report intervals after it dies. One on an SDK
+   * from before workers reported, or with reporting turned off, is never listed
+   * though it runs tasks all the same: an empty answer means nobody *reports*.
+   */
+  async listWorkers(): Promise<WorkerInfo[]> {
+    return (await this.fetch("list_workers", {})).map(rowToWorker);
+  }
+
+  /**
+   * Report a worker as alive for the next `ttlMs`, with what it serves. The
+   * worker's own beat calls this; see `Presence`.
+   */
+  async workerBeat(input: {
+    workerId: string;
+    queues: string[];
+    names: string[];
+    ttlMs: number;
+  }): Promise<WorkerInfo> {
+    const rows = await this.fetch("worker_beat", {
+      worker_id: input.workerId,
+      queues: input.queues,
+      names: input.names,
+      ttl_ms: input.ttlMs,
+    });
+    return rowToWorker(rows[0]);
+  }
+
+  /**
+   * Remove every worker whose last report has lapsed — and `workerId` as well,
+   * when given: a worker that is stopping, which should not linger until its
+   * last report runs out. Returns the ids removed.
+   */
+  async workerGone(workerId?: string): Promise<string[]> {
+    const rows = await this.fetch("worker_gone", { worker_id: workerId ?? null });
+    return rows.map((row) => row.worker_id as string);
   }
 
   // ------------------------------------------------------------- worker side

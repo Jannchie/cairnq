@@ -5,6 +5,7 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
+from ._presence import WorkerInfo
 from .client import CairnQ
 from .context import TaskContext
 from .store.pg_executor import ListenUnavailable, PgExecutor, PgSession
@@ -48,6 +49,7 @@ except PackageNotFoundError:  # source tree without an install
 __all__ = [
     "CairnQ",
     "Worker",
+    "WorkerInfo",
     "TaskContext",
     "Task",
     "TaskDef",

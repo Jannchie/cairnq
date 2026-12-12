@@ -4,6 +4,7 @@ import { isFailed, isSucceeded, type Task, type TaskRef, type TaskStatus } from 
 import { SQLiteStore } from "./store/sqlite.js";
 import { PostgresStore } from "./store/postgres.js";
 import type { PgExecutor } from "./store/pg-executor.js";
+import { explainTimeout, serves, type WorkerInfo } from "./presence.js";
 import type {
   CancelOptions,
   Conflict,
@@ -240,6 +241,30 @@ export class CairnQ {
     return this._store.stats(queue);
   }
 
+  /**
+   * The workers running right now, as each last reported itself: the queues it
+   * claims from and the task names it has handlers for.
+   *
+   * A worker is listed from before its first claim until it stops, or for a few
+   * report intervals after it dies. One on an SDK from before workers reported,
+   * or started with `presenceIntervalMs: 0`, runs tasks without being listed.
+   */
+  listWorkers(): Promise<WorkerInfo[]> {
+    return this._store.listWorkers();
+  }
+
+  /**
+   * Whether a running worker reports a handler for `name` — on `queue`, when
+   * one is given. The question a queued task cannot answer for itself: it looks
+   * the same with nobody there to run it as with everybody busy.
+   *
+   * False means no worker *reports* one; see `listWorkers` for who does not.
+   */
+  async hasWorker(name: string | TaskDef, opts: { queue?: string } = {}): Promise<boolean> {
+    const wanted = taskName(name);
+    return (await this._store.listWorkers()).some((w) => serves(w, wanted, opts.queue));
+  }
+
   /** Wait for a task to finish. Resolves with the terminal Task (any status);
    * throws TaskTimeout without stopping the task, so `wait(err.taskId)` picks the
    * same wait back up — from another process, or after a longer deadline.
@@ -256,7 +281,7 @@ export class CairnQ {
     return pollWait(this._store, taskId, {
       ...opts,
       timeoutMs: opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-    });
+    }).catch((err) => explainTimeout(this._store, err));
   }
 
   /** Wait for whatever task the `key` currently points at — the cross-process
@@ -268,7 +293,7 @@ export class CairnQ {
     return pollWaitByKey(this._store, key, {
       ...opts,
       timeoutMs: opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-    });
+    }).catch((err) => explainTimeout(this._store, err));
   }
 
   /** submit + wait. Resolves with the result on success; rejects with

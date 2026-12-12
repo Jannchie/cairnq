@@ -304,6 +304,24 @@ and a JSON protocol.
   producer that would rather shed load than wait. The limit is soft across
   several producers (see PROTOCOL.md).
 
+- **Knowing whether anyone is there to run a task.** A queued task looks the
+  same with no worker handling its name as with every such worker busy, so
+  workers report themselves — the queues they claim from, the names they
+  handle — and the client can ask:
+
+  ```python
+  await tasks.has_worker("embed", queue="gpu")   # is a running worker serving it?
+  await tasks.list_workers()                     # who is running, and what they serve
+  ```
+
+  A `wait` / `call` that times out on a task still queued asks for you:
+  `TaskTimeout.served_by` (`servedBy`) is how many running workers handle that
+  name on that queue, and the message says so — "no running worker reports a
+  handler" rather than a guess. A worker is listed from before its first claim
+  until it stops, or for 45 s after it dies; `presence_interval_ms` /
+  `presenceIntervalMs` on the worker tunes that, and 0 turns reporting off.
+  It is a diagnostic, not a lock: nothing about claiming depends on it.
+
 ### At-least-once, not exactly-once
 
 A worker can finish an external side effect and then crash before recording

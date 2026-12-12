@@ -10,6 +10,7 @@ from ._wait import (
     poll_wait_by_key,
 )
 from .backpressure import DEFAULT_MAX_WAIT_MS, QueueDepthLimit
+from ._presence import WorkerInfo, explains_timeout
 from .errors import TaskCanceled, TaskFailed, TaskTimeout
 from .models import Task, TaskDef, TaskRef, TaskStatus, task_name
 from .retention import Retention, RetentionSweeper
@@ -238,6 +239,26 @@ class CairnQ:
         and poll `queue_depth()` instead, which is bounded."""
         return await self._store.stats(queue)
 
+    async def list_workers(self) -> list[WorkerInfo]:
+        """The workers running right now, as each last reported itself: the
+        queues it claims from and the task names it has handlers for.
+
+        A worker is listed from before its first claim until it stops, or for a
+        few report intervals after it dies. One on an SDK from before workers
+        reported, or started with `presence_interval_ms=0`, runs tasks without
+        being listed."""
+        return await self._store.list_workers()
+
+    async def has_worker(self, name: str | TaskDef[Any, Any], *, queue: str | None = None) -> bool:
+        """Whether a running worker reports a handler for `name` — on `queue`,
+        when one is given. The question a queued task cannot answer for itself:
+        it looks the same with nobody there to run it as with everybody busy.
+
+        False means no worker *reports* one; see `list_workers` for who does
+        not."""
+        wanted = task_name(name)
+        return any(w.serves(wanted, queue) for w in await self._store.list_workers())
+
     async def queue_depth(self, queue: str, max_depth: int) -> int:
         """How many more tasks fit on `queue` under `max_depth` — 0 once it is
         full. The non-blocking read behind `max_queue_depth`, for a producer that
@@ -245,6 +266,7 @@ class CairnQ:
         `max_depth` index entries, so it stays cheap to ask on every enqueue."""
         return await self._store.queue_depth(queue, max_depth)
 
+    @explains_timeout
     async def wait(
         self,
         task_id: str | Task,
@@ -269,6 +291,7 @@ class CairnQ:
             max_poll_ms=max_poll_ms,
         )
 
+    @explains_timeout
     async def wait_by_key(
         self,
         key: str,

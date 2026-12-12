@@ -104,6 +104,12 @@ worker = Worker.sqlite(
 # retention is the same option in its wider forms: a per-status map, or a list
 # of RetentionRule filtering by anything purge() can (queue, status, name).
 tasks = CairnQ.sqlite("tasks.db", retention=7 * 24 * 3600_000)
+
+# Workers report the queues and names they serve (every presence_interval_ms,
+# 15s by default; 0 turns it off), so "is anyone there to run this?" has an
+# answer. A wait that times out on a queued task carries it as err.served_by.
+await tasks.has_worker("long.job", queue="default")
+await tasks.list_workers()
 ```
 
 A **sync** handler (`def`, not `async def`) is dispatched to a thread, so the

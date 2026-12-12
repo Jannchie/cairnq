@@ -72,24 +72,46 @@ class QueueFull(CairnQError):
         )
 
 
-def _timeout_detail(task: Task | None, key: str | None) -> str:
+def _timeout_detail(task: Task | None, key: str | None, served_by: int | None) -> str:
     """One line of "why hasn't this finished" from the last snapshot wait()
     observed. No worker running, no handler for the name, wrong queue, and two
     processes on different database files all look identical from the API side —
-    queued, never claimed — so that case names the likely causes."""
+    queued, never claimed — so that case names the likely causes.
+
+    `served_by` is how many live workers report a handler for the task's name on
+    its queue, when wait looked (see TaskTimeout.served_by). With it the queued
+    case stops guessing: nobody is there to run the task, or somebody is and has
+    not got to it."""
     if task is None:
         if key is not None:
             return "no task under this key — never submitted, or already purged?"
         return "task not found — wrong database file, or already purged?"
     if task.queued:
         delay_ms = task.run_at_ms - now_ms()
+        handler = f"a handler for '{task.name}' on queue '{task.queue}'"
         if task.attempt == 0 and delay_ms <= 0:
+            if served_by is None:
+                return (
+                    f"never claimed by a worker — is a worker running with {handler}, "
+                    "against this same database?"
+                )
+            if served_by == 0:
+                return (
+                    f"never claimed by a worker — no running worker reports {handler}; "
+                    "is one started, against this same database?"
+                )
             return (
-                "never claimed by a worker — is a worker running with a handler for "
-                f"'{task.name}' on queue '{task.queue}', against this same database?"
+                f"never claimed by a worker — {served_by} running worker(s) report "
+                f"{handler}, so they are busy or the task is behind a backlog"
             )
         next_run = f", next run in ~{delay_ms}ms" if delay_ms > 0 else ""
-        return f"still queued (attempt {task.attempt}/{task.max_attempts}){next_run}"
+        if served_by is None or delay_ms > 0:
+            served = ""
+        elif served_by == 0:
+            served = f"; no running worker reports {handler}"
+        else:
+            served = f"; {served_by} running worker(s) report {handler}"
+        return f"still queued (attempt {task.attempt}/{task.max_attempts}){next_run}{served}"
     if task.cancel_requested:
         return "cancel requested, waiting for the handler to observe it"
     return f"still running (attempt {task.attempt}/{task.max_attempts})"
@@ -106,7 +128,15 @@ class TaskTimeout(CairnQError):
 
     `key` is set when the wait watched a key rather than an id; `task_id` is then
     the task the key pointed at, or the key itself when it pointed at nothing —
-    there was no id to report."""
+    there was no id to report.
+
+    `served_by` is how many running workers report a handler for the task's name
+    on its queue, for a task that timed out still `queued` — 0 says nobody is
+    there to run it, anything else that those workers are busy or the task is
+    behind a backlog. None when there was nothing to look up (the task was not
+    queued) or the lookup itself failed. It counts what workers report, so one
+    on an SDK from before workers reported, or with `presence_interval_ms=0`,
+    is not in it."""
 
     def __init__(
         self,
@@ -119,13 +149,24 @@ class TaskTimeout(CairnQError):
         self.task_id = task_id
         self.task = task
         self.key = key
-        subject = f"task {task_id}" if key is None else f"key {key}"
-        message = (
-            f"{subject} did not finish in time"
-            if timeout_ms is None
-            else f"{subject} did not finish within {timeout_ms}ms: {_timeout_detail(task, key)}"
-        )
-        super().__init__(message)
+        self.served_by: int | None = None
+        self._timeout_ms = timeout_ms
+        super().__init__(self._message())
+
+    def _message(self) -> str:
+        subject = f"task {self.task_id}" if self.key is None else f"key {self.key}"
+        if self._timeout_ms is None:
+            return f"{subject} did not finish in time"
+        detail = _timeout_detail(self.task, self.key, self.served_by)
+        return f"{subject} did not finish within {self._timeout_ms}ms: {detail}"
+
+    def explain(self, served_by: int) -> None:
+        """Record who was there to run the task, and say so in the message.
+        Called by wait once it has looked; not part of constructing the error
+        because the look is a read, and the error is built where none can be
+        awaited."""
+        self.served_by = served_by
+        self.args = (self._message(),)
 
 
 class TaskFailed(CairnQError):
