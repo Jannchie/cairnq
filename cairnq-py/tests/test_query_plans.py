@@ -98,16 +98,29 @@ def planned(tmp_path_factory):
     conn.close()
 
 
+def _copy_of(planned: sqlite3.Connection, path: str) -> sqlite3.Connection:
+    """A copy of `planned`'s database, opened. The rows are checkpointed into
+    the main file first: the database is in WAL mode, and a copy of the file
+    alone is the schema with whatever the log had not yet handed over missing
+    — every row and every statistic, when this was first written."""
+    source = planned.execute("pragma database_list").fetchone()[2]
+    planned.execute("pragma wal_checkpoint(truncate)").fetchall()
+    shutil.copyfile(source, path)
+    conn = sqlite3.connect(path)
+    rows = "select count(*) from cairnq_tasks"
+    assert conn.execute(rows).fetchone() == planned.execute(rows).fetchone()
+    assert conn.execute("select count(*) from sqlite_stat1").fetchone()[0] > 0
+    return conn
+
+
 @pytest.fixture(scope="module")
 def planned_blind(planned, tmp_path_factory):
     """The same rows with no statistics at all — what the planner has on a
     database nothing has analyzed yet, where it guesses a filter's selectivity
     instead of reading it. A statement whose plan must not depend on the
     planner's knowledge is asked through both."""
-    source = planned.execute("pragma database_list").fetchone()[2]
     path = str(tmp_path_factory.mktemp("plans-blind") / "t.db")
-    shutil.copyfile(source, path)
-    conn = sqlite3.connect(path)
+    conn = _copy_of(planned, path)
     conn.execute("delete from sqlite_stat1")
     conn.commit()
     conn.close()
@@ -125,10 +138,8 @@ def planned_sparse_chains(planned, tmp_path_factory):
     NULLs in, so the planner believes one value matches hundreds of rows and
     prices the chain's index accordingly — the case `planned`, which gives
     every row a value, cannot show."""
-    source = planned.execute("pragma database_list").fetchone()[2]
     path = str(tmp_path_factory.mktemp("plans-sparse") / "t.db")
-    shutil.copyfile(source, path)
-    conn = sqlite3.connect(path)
+    conn = _copy_of(planned, path)
     conn.execute("update cairnq_tasks set correlation_id = null where rowid % 200 != 0")
     conn.commit()
     conn.execute("analyze")

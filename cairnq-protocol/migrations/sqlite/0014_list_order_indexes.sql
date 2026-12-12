@@ -69,10 +69,10 @@
 -- its prefix.
 --
 -- All four are built inside the migration's write transaction, over every row:
--- 1.2 to 2.0s each for a 1M-row, 430MB database on a warm local SSD, 5 to 7s
--- together across runs — at the default busy timeout of 5s at that size, and
--- under it only well below. See "Upgrading" in the README for a large
--- database.
+-- 1.2 to 2.0s each for a 1M-row, 430MB database on a warm local SSD, 5 to 8s
+-- together across runs, commit included — past the default busy timeout of 5s
+-- at that size, and under it only well below. See "Upgrading" in the README
+-- for a large database.
 --
 -- An SDK older than this migration is unaffected apart from the writes: it
 -- names no index, and it orders list by created_at_ms, which none of these

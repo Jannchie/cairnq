@@ -75,9 +75,12 @@
 -- plans better than SQLite could; what it gains is not having to. For several
 -- filters at once those counts let it pick the rarer filter to read through.
 --
--- All four are built inside the migration's transaction, over every row, and
--- block writes to cairnq_tasks while they build — no CONCURRENTLY, for the
--- reason 0008 gives. See "Upgrading" in the README for a large database.
+-- All four are built inside the migration's transaction, over every row — no
+-- CONCURRENTLY, for the reason 0008 gives. The first statement drops an index,
+-- which takes cairnq_tasks' ACCESS EXCLUSIVE lock, and the lock is held to the
+-- commit: reads of the table wait as well as writes, for all four builds, and
+-- the drop itself queues behind any transaction still open on the table. See
+-- "Upgrading" in the README for a large database.
 --
 -- An SDK older than this migration is unaffected apart from the writes: it
 -- names no index, and it orders list by created_at_ms, which none of these

@@ -523,8 +523,11 @@ task it names may have been purged since. Two things follow that `offset` cannot
 offer. A page costs the same wherever it is, being a seek to the cursor rather
 than a walk past everything before it; and tasks submitted while a caller pages
 do not move the pages still to come, because a new id sorts after every cursor
-already handed out. (An SDK whose clock runs behind mints ids that sort earlier
-than their arrival, so a task from one can land among pages already read.)
+handed out before its millisecond. (Within one millisecond the order of ids is
+random, so a task minted in the same millisecond as the cursor's can land on a
+later page; and an SDK whose clock runs behind mints ids that sort earlier
+than their arrival, so a task from one can land among pages already read.
+Nothing is skipped or returned twice either way.)
 `offset` is still accepted, alone or after a cursor, and still reads and
 discards what it skips.
 
@@ -541,8 +544,10 @@ value is on every task or on ten, and whether or not the planner has statistics
 — pinned by test. `correlation_id` has the same kind of index for a different
 reason: most tasks have none, SQLite's average for the column counts the NULLs,
 and on that estimate a cursor page of a chain walked the primary key instead.
-`root_id` matches a handful of rows and every task has one; it keeps its
-one-column index, under a cursor too, and sorts that handful.
+`root_id` usually matches a handful of rows and every task has one; it keeps
+its one-column index, under a cursor too, and sorts what it matches — so a
+page of one root's tasks costs the size of that root's tree, which is felt
+when a single root fans out to tens of thousands of tasks.
 
 Several of `status`, `queue` and `name` together have no index of their own.
 The planner reads through one filter's index and checks the others row by row,
