@@ -157,7 +157,16 @@ default `concurrency=1`. Size `concurrency` for how much work you want running a
 once and `batch` for what the downstream API wants — they no longer trade against
 each other. Each name draws its own quota from one claim, so a big `batch` on one
 name never starts extra calls for another, and a name with a deep backlog cannot
-starve the others.
+starve the others at its priority.
+
+**`priority` holds across names.** A task with a higher `priority` is claimed
+before a lower one whenever the same worker could run either — also when the two
+names draw separately because they batch or share a `resource`, so a `query` at
+priority 10 does not take turns with a backlog of `ingest` at 0 for one GPU.
+Names at the same priority take turns, longest-waiting first. Priority orders
+what is claimed next; it does not interrupt a call that is already running, and
+a batch is filled from its own name — the task at 10 rides with the tasks next
+in line for that name, one call's worth.
 
 **A `resource` caps a scarce thing that one or several names contend for** — a
 GPU, an index that tolerates a single writer. The limit belongs to the thing, so

@@ -301,6 +301,25 @@ def test_purge_unfiltered_reads_in_completion_order(planned):
     assert "TEMP B-TREE" not in got, f"purge now sorts instead of reading in order: {got}"
 
 
+def test_claim_heads_probes_each_name_in_claim_order(planned):
+    """claim_heads runs inside the claim transaction on every poll that has more
+    than one draw to order, so it must cost a probe per (queue, name), not a
+    pass over the backlog: the name index read in claim order, stopping at the
+    first due row, with no sort in front of it."""
+    got = plan(
+        planned,
+        "claim_heads",
+        {"queues": '["default","rpc"]', "names": '["job1","job2"]', "now_ms": 10**12},
+    )
+    assert "cairnq_tasks_claim_name_idx" in got, got
+    assert "SCAN t" not in got and "SCAN cairnq_tasks" not in got, (
+        f"claim_heads now reads the whole table: {got}"
+    )
+    assert "TEMP B-TREE FOR ORDER BY" not in got, (
+        f"claim_heads sorts a name's backlog to find its head: {got}"
+    )
+
+
 def test_queue_depth_stays_bounded(planned):
     """queue_depth exists to be affordable to ask often: it must read at most
     :max_depth index entries, never count the whole backlog."""

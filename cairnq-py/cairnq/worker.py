@@ -291,6 +291,7 @@ class _ClaimPlanner:
         self,
         free: int,
         claim: Callable[[list[str] | None, int], Awaitable[list[Task]]],
+        heads: Callable[[list[str]], Awaitable[dict[str, int]]],
         split: Callable[
             [list[Task], "dict[str, _Registration]"],
             list[tuple["_Registration | None", list[Task]]],
@@ -298,9 +299,25 @@ class _ClaimPlanner:
     ) -> list[tuple[_ClaimSource, list[tuple["_Registration | None", list[Task]]]]]:
         """Draw up to `free` handler calls from one claim transaction.
 
-        Sources are served least-recently-served first — in a fixed order the
-        first source would take every free slot and the rest would starve behind
-        its backlog. A source moves to the back only when a draw actually gave it
+        The source whose first due task has the highest priority draws first, so
+        priority means the same thing across names that draw separately as it
+        does inside one draw: a `query` at priority 10 is not made to take turns
+        with a backlog of `ingest` at 0 for the GPU they share. `heads` is the
+        one read that answers it, asked only when more than one source could
+        draw — with a single source there is no order to decide — and a source
+        it reports nothing due for is skipped rather than drawn empty.
+
+        While sources compete, a draw is **one call**, and the head of the
+        source that drew is read again before the next: a draw that took
+        everything it had room for would carry the tasks behind its head
+        along with it, and a `query` at 10 followed by a backlog at 0 would
+        take both GPU units from an `ingest` at 5. The last source left with
+        anything due has nobody to be compared with and takes the rest of
+        the budget in one draw.
+
+        Among sources at the same priority, least-recently-served goes first —
+        in a fixed order the first source would take every free slot and the
+        rest would starve behind its backlog. A source moves to the back only when a draw actually gave it
         rows: one that was passed over, because its resource was full or nothing
         of its was queued, keeps its place and is first in line when that
         changes. Turning the order on every poll instead — which this used to do
@@ -311,7 +328,8 @@ class _ClaimPlanner:
         Each draw sizes itself from what the previous ones took, so a source with
         nothing queued costs nothing; that feedback is why this runs inside the
         claim transaction rather than dividing the budget up front. It must await
-        nothing but `claim` — the store holds the write lock while it runs.
+        nothing but `claim` and `heads` — the store holds the write lock while
+        it runs.
 
         `split` is the worker's `_deliveries`: rows become handler calls there, so
         spending the budget against its result is the only way the two cannot
@@ -320,13 +338,6 @@ class _ClaimPlanner:
         rows split by a registration made since would be neither — a batch of
         four re-registered without one becomes four calls on a resource that
         had room for one."""
-        drawn: list[tuple[_ClaimSource, list[tuple[_Registration | None, list[Task]]]]] = []
-        left = free
-        # Resource units this poll has already drawn. `_in_flight` only moves
-        # when a call is dispatched, which happens after this whole plan returns
-        # — so without a local tally two sources sharing a resource would each
-        # see its full ceiling and together overshoot it.
-        taken: dict[str, int] = {}
         # The sources as they stood when this plan began. A handler registered
         # while a claim below is in flight replaces them (see rebuild), and
         # turning the order of the old ones into the new tuple would put a
@@ -334,23 +345,84 @@ class _ClaimPlanner:
         # and without the resource they have since been given.
         sources = self._sources
         regs = self._regs
-        for src in sources:
-            if left <= 0:
-                break
+        open_ = [src for src in sources if self._headroom(src, {}) != 0]
+        # One entry per draw, in the order they were made — which is the
+        # order the calls start in, so a source drawn twice does not have
+        # its second call start ahead of what was drawn between the two.
+        drawn: list[tuple[_ClaimSource, list[tuple[_Registration | None, list[Task]]]]] = []
+        # The sources that drew, least recently served first: a source drawn
+        # again moves to the back again. Kept by first service instead, two
+        # sources sharing three slots would go A, B, A on every poll and
+        # leave A at the front each time — two calls in three, for as long
+        # as both have work.
+        served: list[_ClaimSource] = []
+        left = free
+        # Resource units this poll has already drawn. `_in_flight` only moves
+        # when a call is dispatched, which happens after this whole plan returns
+        # — so without a local tally two sources sharing a resource would each
+        # see its full ceiling and together overshoot it.
+        taken: dict[str, int] = {}
+
+        def quota_of(src: _ClaimSource) -> int:
             own = self._headroom(src, taken)
-            quota = left if own is None else min(own, left)
-            if quota <= 0:
-                continue
+            return left if own is None else min(own, left)
+
+        async def draw(src: _ClaimSource, quota: int) -> bool:
+            nonlocal left
             rows = await claim(list(src.names), src.batch * quota)
             if not rows:
-                continue
+                return False
             calls = split(rows, regs)
             drawn.append((src, calls))
+            if src in served:
+                served.remove(src)
+            served.append(src)
             left -= len(calls)
             if src.resource is not None:
                 taken[src.resource] = taken.get(src.resource, 0) + len(calls)
-        if drawn and self._sources is sources:
-            served = [src for src, _ in drawn]
+            return True
+
+        if len(open_) == 1:
+            await draw(open_[0], quota_of(open_[0]))
+        elif len(open_) > 1:
+            # The priority of each source's first due row; absent when it has none.
+            top: dict[_ClaimSource, int] = {}
+
+            async def read(sources: list[_ClaimSource]) -> None:
+                head = await heads([name for src in sources for name in src.names])
+                for src in sources:
+                    best = max((head[n] for n in src.names if n in head), default=None)
+                    if best is None:
+                        top.pop(src, None)
+                    else:
+                        top[src] = best
+
+            await read(open_)
+            # Least recently served first, and kept that way: a source that
+            # draws goes to the back, so sources at one priority take turns
+            # here too.
+            line = [src for src in open_ if src in top]
+            while left > 0:
+                nxt: _ClaimSource | None = None
+                for src in line:
+                    if quota_of(src) <= 0:
+                        continue
+                    if nxt is None or top[src] > top[nxt]:
+                        nxt = src
+                if nxt is None:
+                    break
+                src = nxt
+                line = [other for other in line if other is not src]
+                contested = any(quota_of(other) > 0 for other in line)
+                # Nothing came back: another worker took its rows since the read.
+                if not await draw(src, 1 if contested else quota_of(src)):
+                    continue
+                if left <= 0 or not contested:
+                    continue
+                await read([src])
+                if src in top:
+                    line.append(src)
+        if served and self._sources is sources:
             self._sources = (
                 tuple(s for s in self._sources if s not in served) + tuple(served)
             )
@@ -694,8 +766,8 @@ class Worker:
                         # transaction. Read after _freed is cleared, so a
                         # release landing from here on is not missed.
                         names=self._planner.open_names(),
-                        plan=lambda claim, free=free: self._planner.plan(
-                            free, claim, self._deliveries
+                        plan=lambda claim, heads, free=free: self._planner.plan(
+                            free, claim, heads, self._deliveries
                         ),
                     )
                 except Exception as exc:

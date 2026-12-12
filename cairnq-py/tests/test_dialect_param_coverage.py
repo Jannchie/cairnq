@@ -94,6 +94,17 @@ async def _exercise_every_operation(store: RecordingStore) -> None:
         queues=["default", "other"], names=["job"], worker_id=worker, lease_ms=5_000, limit=1
     )
 
+    # The read a worker orders its per-name draws by, which only a claim
+    # session's plan can reach.
+    await store.submit(name="job", payload={})
+    await store.claim_session(
+        queues=["default"],
+        worker_id=worker,
+        lease_ms=5_000,
+        names=["job"],
+        plan=lambda _claim, heads: heads(["job"]),
+    )
+
     await store.cancel(task.id)
     await store.retry(task.id, reset_attempt=False)
     await store.queue_depth("default", 10)

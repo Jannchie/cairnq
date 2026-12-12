@@ -230,9 +230,24 @@ class ClaimPlanner {
   /**
    * Draw up to `free` handler calls from one claim transaction.
    *
-   * Sources are served least-recently-served first — in a fixed order the first
-   * source would take every free slot and the rest would starve behind its
-   * backlog. A source moves to the back only when a draw actually gave it rows:
+   * The source whose first due task has the highest priority draws first, so
+   * priority means the same thing across names that draw separately as it does
+   * inside one draw: a `query` at priority 10 is not made to take turns with a
+   * backlog of `ingest` at 0 for the GPU they share. `heads` is the one read
+   * that answers it, asked only when more than one source could draw — with a
+   * single source there is no order to decide — and a source it reports nothing
+   * due for is skipped rather than drawn empty.
+   *
+   * While sources compete, a draw is **one call**, and the head of the source
+   * that drew is read again before the next: a draw that took everything it
+   * had room for would carry the tasks behind its head along with it, and a
+   * `query` at 10 followed by a backlog at 0 would take both GPU units from an
+   * `ingest` at 5. The last source left with anything due has nobody to be
+   * compared with and takes the rest of the budget in one draw.
+   *
+   * Among sources at the same priority, least-recently-served goes first — in a
+   * fixed order the first source would take every free slot and the rest would
+   * starve behind its backlog. A source moves to the back only when a draw actually gave it rows:
    * one that was passed over, because its resource was full or nothing of its
    * was queued, keeps its place and is first in line when that changes. Turning
    * the order on every poll instead — which this used to do — lets the polls
@@ -243,7 +258,8 @@ class ClaimPlanner {
    * Each draw sizes itself from what the previous ones took, so a source with
    * nothing queued costs nothing; that feedback is why this runs inside the
    * claim transaction rather than dividing the budget up front. It must await
-   * nothing but `claim` — the store holds the write lock while it runs.
+   * nothing but `claim` and `heads` — the store holds the write lock while it
+   * runs.
    *
    * `split` is the worker's deliveries(): rows become handler calls there, so
    * spending the budget against its result is the only way the two cannot
@@ -256,18 +272,12 @@ class ClaimPlanner {
   async plan(
     free: number,
     claim: (names: string[] | null, limit: number) => Promise<Task[]>,
+    heads: (names: string[]) => Promise<Map<string, number>>,
     split: (
       rows: Task[],
       regs: ReadonlyMap<string, Registration>,
     ) => [Registration | undefined, Task[]][],
   ): Promise<Draw[]> {
-    const drawn: Draw[] = [];
-    let left = free;
-    // Resource units this poll has already drawn. `inFlight` only moves when a
-    // call is dispatched, which happens after this whole plan returns — so
-    // without a local tally two sources sharing a resource would each see its
-    // full ceiling and together overshoot it.
-    const taken = new Map<string, number>();
     // The sources as they stood when this plan began. A handler registered
     // while a claim below is in flight replaces them (see rebuild), and
     // turning the order of the old ones into the new list would put a source
@@ -275,21 +285,74 @@ class ClaimPlanner {
     // without the resource they have since been given.
     const sources = this.sources;
     const regs = this.regs;
-    for (const src of sources) {
-      if (left <= 0) break;
-      const quota = Math.min(this.headroom(src, taken) ?? left, left);
-      if (quota <= 0) continue;
+    const none = new Map<string, number>();
+    const open = sources.filter((src) => this.headroom(src, none) !== 0);
+    // One entry per draw, in the order they were made — which is the order
+    // the calls start in, so a source drawn twice does not have its second
+    // call start ahead of what was drawn between the two.
+    const drawn: Draw[] = [];
+    // The sources that drew, least recently served first: a source drawn
+    // again moves to the back again. Kept by first service instead, two
+    // sources sharing three slots would go A, B, A on every poll and
+    // leave A at the front each time — two calls in three, for as long
+    // as both have work.
+    const served = new Set<ClaimSource>();
+    let left = free;
+    // Resource units this poll has already drawn. `inFlight` only moves when a
+    // call is dispatched, which happens after this whole plan returns — so
+    // without a local tally two sources sharing a resource would each see its
+    // full ceiling and together overshoot it.
+    const taken = new Map<string, number>();
+    const quotaOf = (src: ClaimSource): number =>
+      Math.min(this.headroom(src, taken) ?? left, left);
+    const draw = async (src: ClaimSource, quota: number): Promise<boolean> => {
       const rows = await claim(src.names, src.batch * quota);
-      if (!rows.length) continue;
+      if (!rows.length) return false;
       const calls = split(rows, regs);
       drawn.push({ src, calls });
+      served.delete(src);
+      served.add(src);
       left -= calls.length;
       if (src.resource != null) {
         taken.set(src.resource, (taken.get(src.resource) ?? 0) + calls.length);
       }
+      return true;
+    };
+    if (open.length === 1) {
+      await draw(open[0], quotaOf(open[0]));
+    } else if (open.length > 1) {
+      // The priority of each source's first due row; absent when it has none.
+      const top = new Map<ClaimSource, number>();
+      const read = async (sources: ClaimSource[]): Promise<void> => {
+        const head = await heads(sources.flatMap((src) => src.names));
+        for (const src of sources) {
+          const best = Math.max(...src.names.map((name) => head.get(name) ?? -Infinity));
+          if (best > -Infinity) top.set(src, best);
+          else top.delete(src);
+        }
+      };
+      await read(open);
+      // Least recently served first, and kept that way: a source that draws
+      // goes to the back, so sources at one priority take turns here too.
+      let line = open.filter((src) => top.has(src));
+      while (left > 0) {
+        let next: ClaimSource | undefined;
+        for (const src of line) {
+          if (quotaOf(src) <= 0) continue;
+          if (next === undefined || top.get(src)! > top.get(next)!) next = src;
+        }
+        if (next === undefined) break;
+        const src = next;
+        line = line.filter((other) => other !== src);
+        const contested = line.some((other) => quotaOf(other) > 0);
+        // Nothing came back: another worker took its rows since the read.
+        if (!(await draw(src, contested ? 1 : quotaOf(src)))) continue;
+        if (left <= 0 || !contested) continue;
+        await read([src]);
+        if (top.has(src)) line.push(src);
+      }
     }
-    if (drawn.length && this.sources === sources) {
-      const served = new Set(drawn.map((d) => d.src));
+    if (served.size && this.sources === sources) {
       this.sources = [...this.sources.filter((s) => !served.has(s)), ...served];
     }
     return drawn;
@@ -621,8 +684,8 @@ export class Worker {
           // worker, so it must not be what opens the transaction. Read after
           // freed$ is armed, so a release landing from here on is not missed.
           { queues: this.queues, workerId: this.ownId, leaseMs, names: this.planner.openNames() },
-          (claim) =>
-            this.planner.plan(free, claim, (rows, regs) => this.deliveries(rows, regs)),
+          (claim, heads) =>
+            this.planner.plan(free, claim, heads, (rows, regs) => this.deliveries(rows, regs)),
         );
       } catch (err) {
         // A claim can fail transiently (lock contention, a dropped connection).

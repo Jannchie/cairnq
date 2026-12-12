@@ -334,10 +334,10 @@ async def test_work_behind_a_full_resource_opens_no_claim_transaction(client, db
 
     class Counting(SQLiteStore):
         async def claim_session(self, *, plan, **kwargs):
-            async def counted(claim):
+            async def counted(claim, heads):
                 nonlocal sessions
                 sessions += 1
-                return await plan(claim)
+                return await plan(claim, heads)
 
             return await super().claim_session(plan=counted, **kwargs)
 
@@ -384,7 +384,7 @@ async def test_a_handler_registered_during_a_claim_keeps_its_resource_ceiling(cl
         done = False
 
         async def claim_session(self, *, plan, **kwargs):
-            async def during(claim):
+            async def during(claim, heads):
                 async def claiming(names, limit):
                     rows = await claim(names, limit)
                     if rows and not self.done:
@@ -392,7 +392,7 @@ async def test_a_handler_registered_during_a_claim_keeps_its_resource_ceiling(cl
                         worker.register("render", render, resource="gpu")
                     return rows
 
-                return await plan(claiming)
+                return await plan(claiming, heads)
 
             return await super().claim_session(plan=during, **kwargs)
 
@@ -441,7 +441,7 @@ async def test_what_a_claim_took_runs_under_the_registration_it_was_drawn_with(
         done = False
 
         async def claim_session(self, *, plan, **kwargs):
-            async def during(claim):
+            async def during(claim, heads):
                 async def claiming(names, limit):
                     rows = await claim(names, limit)
                     if rows and not self.done:
@@ -449,7 +449,7 @@ async def test_what_a_claim_took_runs_under_the_registration_it_was_drawn_with(
                         worker.register("render", single, resource="gpu")
                     return rows
 
-                return await plan(claiming)
+                return await plan(claiming, heads)
 
             return await super().claim_session(plan=during, **kwargs)
 
