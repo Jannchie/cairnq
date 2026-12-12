@@ -119,6 +119,13 @@ export interface WorkerOptions {
    */
   maxRunMs?: number;
   /**
+   * How long `stop()` lets running handlers finish when it is not given a
+   * `graceMs` of its own — which is how `serve()` stops on SIGINT/SIGTERM and
+   * how `background()` stops when its callback returns. Unset waits for them
+   * without limit. See `stop`.
+   */
+  stopGraceMs?: number;
+  /**
    * Call ceilings that several names can draw from, by name — `{ gpu: 1 }`.
    * A handler joins one with `task(name, { resource: "gpu" }, fn)`.
    *
@@ -166,6 +173,8 @@ function timeoutEnvelope(name: string, maxRunMs: number): Record<string, unknown
 }
 
 const TIMED_OUT = Symbol("cairnq.timedOut");
+/** What `attempt` resolves to when a stop's grace period ran out under it. */
+const RELEASED = Symbol("cairnq.released");
 
 /**
  * The worker's claim-scheduling state, in one object: which names draw together
@@ -400,6 +409,16 @@ export class Worker {
   private readonly backoffMaxMs: number;
   private stopped = false;
   private stopWake!: () => void;
+  // The grace period of a stop: when it must end, the timer that ends it, and
+  // the attempts to tell. A set of callbacks rather than one promise to race
+  // against — every attempt would otherwise leave a reaction on a promise
+  // that, in a worker nobody stops, never settles.
+  private active = false;
+  private hasRun = false;
+  private graceOver = false;
+  private graceDeadline: number | null = null;
+  private graceTimer: NodeJS.Timeout | null = null;
+  private readonly graceWaiters = new Set<() => void>();
   // Re-armed before each claim, resolved when a call gives a resource unit
   // back. A claim can come back empty because a resource is at capacity rather
   // than the queue, and that release is local — no store notification covers
@@ -436,6 +455,9 @@ export class Worker {
           `resources[${JSON.stringify(resource)}] must be an integer >= 1, got ${capacity}`,
         );
       }
+    }
+    if (opts.stopGraceMs != null && !(opts.stopGraceMs >= 0)) {
+      throw new Error(`stopGraceMs must be >= 0, got ${opts.stopGraceMs}`);
     }
     if (opts.maxQueueDepth != null) {
       store.useBackpressure({
@@ -557,9 +579,41 @@ export class Worker {
     return this;
   }
 
-  stop(): void {
+  /**
+   * Stop claiming, and return from `run()` once the handlers in flight are done.
+   * Handlers see `ctx.stopping` turn true.
+   *
+   * Without `graceMs` (and with no `stopGraceMs` on the worker) that wait has no
+   * limit. With one, a handler still running when it ends is abandoned and its
+   * task **released**: back to `queued`, claimable at once, the interrupted
+   * attempt not counted — so a deploy does not cost a task an attempt, or fail
+   * one submitted with `maxAttempts: 1`. The abandoned handler is treated as one
+   * that hit `maxRunMs`: `ctx.signal` aborts and its writes throw LostLease, but
+   * nothing can interrupt the code itself, so it should watch `ctx.stopping` or
+   * `ctx.signal`. `graceMs: 0` releases everything immediately.
+   *
+   * Calling it again can only shorten the wait, never extend it. A stopped
+   * worker does not run again.
+   */
+  stop(opts: { graceMs?: number } = {}): void {
+    const graceMs = opts.graceMs ?? this.opts.stopGraceMs;
+    if (graceMs != null && this.active) this.armGrace(graceMs);
+    if (this.stopped) return;
     this.stopped = true;
     this.stopWake();
+  }
+
+  private armGrace(graceMs: number): void {
+    const wait = Math.max(0, graceMs);
+    const deadline = Date.now() + wait;
+    if (this.graceOver || (this.graceDeadline != null && this.graceDeadline <= deadline)) return;
+    this.graceDeadline = deadline;
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    this.graceTimer = setTimeout(() => {
+      this.graceOver = true;
+      for (const wake of this.graceWaiters) wake();
+      this.graceWaiters.clear();
+    }, wait);
   }
 
   /** Close the underlying store connection. Call after run() returns. */
@@ -587,6 +641,15 @@ export class Worker {
     // beyond even stop()'s reach.
     const concurrency = Math.max(1, opts.concurrency ?? this.opts.concurrency ?? 1);
     const leaseMs = this.opts.leaseMs ?? 30_000;
+    // Loudly, because the alternative is a run() that returns at once having
+    // done nothing — which reads as a worker with an empty queue. Only a worker
+    // that has already run: a stop that lands before the first run() is an
+    // ordinary stop, and that run simply has nothing to do.
+    if (this.stopped && this.hasRun) {
+      throw new Error("this Worker was stopped and cannot run again; create a new Worker");
+    }
+    this.hasRun = true;
+    this.active = true;
     await this.store.connect();
     // Reported before the first claim, so a worker that is claiming is listed.
     const presence = await startPresence(
@@ -607,8 +670,12 @@ export class Worker {
       // Whatever ends the loop — stop(), or something unexpected out of the body
       // — nothing this worker started may outlive run(). serve() closes the store
       // as soon as run() settles, and a handler still holding the connection
-      // would fault on it.
+      // would fault on it. A stop with a grace period bounds this wait from
+      // inside: when it runs out, each call still in its handler releases its
+      // tasks and returns (see attempt()).
       await Promise.all([...running]);
+      this.active = false;
+      if (this.graceTimer) clearTimeout(this.graceTimer);
     }
   }
 
@@ -650,6 +717,7 @@ export class Worker {
     return new TaskContext(this.store, task, this.ownId, leaseMs, {
       retryBackoffMs: this.backoffMs,
       retryBackoffMaxMs: this.backoffMaxMs,
+      stopping: () => this.stopped,
     });
   }
 
@@ -857,6 +925,12 @@ export class Worker {
         await this.settleEach(left, (c) => this.safeFail(c, envelope, retryable));
         return;
       }
+      if (result === RELEASED) {
+        // The stop's grace period ran out with the handler still going. Whatever
+        // it had not settled itself goes back to the queue.
+        await this.settleEach(ctxs, (c) => this.safeRelease(c));
+        return;
+      }
       // A batch handler's return maps task id -> result; a single-task handler's
       // return *is* the result. Anything else a batch returns is ignored, so its
       // leftovers succeed with no result — hence the empty map rather than
@@ -991,22 +1065,47 @@ export class Worker {
    * lease recovery is NOT involved, so redelivery is immediate.
    */
   private async attempt(invoke: () => unknown, ctxs: TaskContext[]): Promise<unknown> {
+    // A claim that returned after the grace period was already over: the
+    // handler is not started at all, so no part of it runs for a task that
+    // is about to be given back.
+    if (this.graceOver) {
+      for (const ctx of ctxs) ctx.markLeaseLost();
+      return RELEASED;
+    }
     const maxRunMs = this.opts.maxRunMs;
-    if (maxRunMs == null) return invoke();
     // As a real promise: the race needs one (a handler may return a plain
-    // value), and the timeout path .catch()es it.
+    // value), and the abandoning paths .catch() it.
     const run = (async () => invoke())();
-    let timer!: NodeJS.Timeout;
-    const winner = await Promise.race([
+    let timer: NodeJS.Timeout | undefined;
+    let onGraceOver!: () => void;
+    const racers: Promise<unknown>[] = [
       run,
-      new Promise<typeof TIMED_OUT>((r) => (timer = setTimeout(() => r(TIMED_OUT), maxRunMs))),
-    ]).finally(() => clearTimeout(timer));
-    if (winner !== TIMED_OUT) return winner;
+      // The other way an attempt is abandoned: a stop whose grace period ran
+      // out. Resolves RELEASED rather than throwing, because nothing went wrong
+      // with the attempt — the caller gives its tasks back instead of failing
+      // them.
+      new Promise<typeof RELEASED>((r) => {
+        onGraceOver = () => r(RELEASED);
+        if (this.graceOver) onGraceOver();
+        else this.graceWaiters.add(onGraceOver);
+      }),
+    ];
+    if (maxRunMs != null) {
+      racers.push(
+        new Promise<typeof TIMED_OUT>((r) => (timer = setTimeout(() => r(TIMED_OUT), maxRunMs))),
+      );
+    }
+    const winner = await Promise.race(racers).finally(() => {
+      clearTimeout(timer);
+      this.graceWaiters.delete(onGraceOver);
+    });
+    if (winner !== TIMED_OUT && winner !== RELEASED) return winner;
     for (const ctx of ctxs) ctx.markLeaseLost();
     // The zombie may still reject later; that must not become an unhandled
-    // rejection — its outcome was already decided to be handler_timeout.
+    // rejection — its outcome was already decided.
     run.catch(() => {});
-    throw new AttemptTimeout(maxRunMs);
+    if (winner === RELEASED) return RELEASED;
+    throw new AttemptTimeout(maxRunMs!);
   }
 
   /**
@@ -1072,6 +1171,27 @@ export class Worker {
       },
       done,
     };
+  }
+
+  /**
+   * Give one abandoned task back to the queue. The context is marked settled
+   * whatever the write did: the worker is finished with this task, and the
+   * handler it abandoned may yet return — into a worker that has stopped and a
+   * store that may be closed. A release that could not be written leaves the
+   * task to lease recovery, which is what every task got before there was one.
+   */
+  private async safeRelease(ctx: TaskContext): Promise<void> {
+    try {
+      await this.store.release({
+        taskId: ctx.taskId,
+        workerId: this.ownId,
+        attempt: ctx.attempt,
+      });
+    } catch (err) {
+      if (!(err instanceof LostLease)) throw err;
+    } finally {
+      ctx.markSettled();
+    }
   }
 
   private async safeFail(

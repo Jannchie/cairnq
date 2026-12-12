@@ -15,6 +15,9 @@ async def create_summary(ctx, payload):
     return {"summary": await llm.summarize(payload["text"])}
 
 worker.serve()                        # blocking entry point; Ctrl-C closes cleanly
+# Pass stop_grace_ms=20_000 to the worker to bound that shutdown: handlers see
+# ctx.stopping, and tasks still running after 20s go back to the queue with
+# their attempt handed back instead of waiting out a lease.
 
 # API side (in your server) — submit returns immediately.
 tasks = CairnQ.sqlite("tasks.db")

@@ -169,6 +169,10 @@ class Runner:
                 task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"), error=a["error"],
                 retryable=a.get("retryable", True), delay_ms=a.get("delay_ms", 0),
             )
+        if op == "release":
+            return await s.release(
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt")
+            )
         if op == "purge":
             return await c.purge(
                 older_than_ms=a.get("older_than_ms", 0),

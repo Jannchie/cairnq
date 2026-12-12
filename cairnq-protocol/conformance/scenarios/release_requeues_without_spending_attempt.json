@@ -1,0 +1,15 @@
+{
+  "name": "release_requeues_without_spending_attempt",
+  "description": "release gives a running task back: queued and claimable at once, lease and progress cleared, and the attempt its claim counted handed back — so a task with max_attempts 1 is still deliverable",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {}, "max_attempts": 1 }, "save": "t" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$c.0", "equals": { "attempt": 1 } },
+    { "op": "progress", "args": { "id": "$t.id", "worker_id": "w1", "progress": 0.5, "message": "half" }, "save": "p" },
+    { "op": "release", "args": { "id": "$t.id", "worker_id": "w1" }, "save": "r", "expect": { "equals": { "status": "queued", "attempt": 0 }, "isNull": ["worker_id", "lease_until_ms", "progress", "message", "completed_at_ms", "error"] } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w2", "lease_ms": 5000 }, "save": "c2", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$c2.0.id", "equalsRef": "$t.id" },
+    { "op": "expect", "target": "$c2.0", "equals": { "status": "running", "worker_id": "w2", "attempt": 1 } },
+    { "op": "succeed", "args": { "id": "$t.id", "worker_id": "w2", "result": { "ok": true } }, "save": "s", "expect": { "equals": { "status": "succeeded" } } }
+  ]
+}

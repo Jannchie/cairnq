@@ -382,7 +382,7 @@ class TaskStore(ABC):
     # --------------------------------------------------------------- internals
     async def _owned_write(self, name: str, task_id: str, params: dict[str, Any]) -> Task:
         """An ownership-checked worker write (heartbeat/progress/succeed/complete/
-        fail). Each statement's WHERE pins the row to `running`, this worker and —
+        fail/release). Each statement's WHERE pins the row to `running`, this worker and —
         when the caller names one — this attempt, so 0 rows back means the task is
         no longer this attempt's: recovered, re-claimed, or settled. Every such
         write reports it the same way.
@@ -392,7 +392,7 @@ class TaskStore(ABC):
         write would throw finished work away for a redelivery nobody asked for.
         `attempt` is the fence that makes that safe: without it a handler left
         over from an earlier attempt could write against a later one claimed
-        under the same worker id. TaskContext always passes it; it is optional on
+        under the same worker id. TaskContext and the worker always pass it; it is optional on
         the store so a caller driving it directly is not broken by its absence,
         and gets the (running, worker) check alone."""
         rows = await self._fetch(name, params)
@@ -972,6 +972,23 @@ class TaskStore(ABC):
                 "attempt": attempt,
                 "result": None if result is None else dump_json(result),
             },
+        )
+
+    async def release(
+        self, *, task_id: str, worker_id: str, attempt: int | None = None
+    ) -> Task:
+        """Give a running task back unfinished: `queued` again, claimable at
+        once, and with the attempt its claim counted handed back — or `canceled`,
+        if a cancel was requested while it ran. What a worker does with a handler
+        it has to abandon at shutdown, so that an interrupted attempt is not
+        charged as a failed one. Ownership-checked like every other settlement —
+        by attempt, not by the lease's clock: a stopping worker whose heartbeat
+        failed still holds what nobody has recovered, and that is when giving it
+        back matters."""
+        return await self._owned_write(
+            "release",
+            task_id,
+            {"id": task_id, "worker_id": worker_id, "attempt": attempt},
         )
 
     def _transaction_with_session(

@@ -122,6 +122,12 @@ async def _exercise_every_operation(store: RecordingStore) -> None:
     await store.purge(older_than_ms=0, queue="default", limit=10)
     await store.purge(older_than_ms=0, queue="default", status="succeeded", limit=10)
 
+    # A task of its own for release, which takes it out of `running` like the
+    # terminal writes above do.
+    await store.submit(name="job", payload={}, queue="released")
+    held = await store.claim(queues=["released"], worker_id=worker, lease_ms=5_000, limit=1)
+    await store.release(task_id=held[0].id, worker_id=worker)
+
 
 @pytest.fixture
 async def recorded(db_path):
