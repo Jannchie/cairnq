@@ -535,8 +535,18 @@ record. Consequences worth stating:
   Draw order is an SDK scheduling choice, not a contract — it leaves no trace in
   the database and conformance cannot observe it. Worth stating anyway: an SDK
   serving draws in a fixed order lets the first name take the whole budget every
-  poll and starves the rest behind its backlog, so both SDKs here rotate the
-  starting point between polls.
+  poll and starves the rest behind its backlog, so both SDKs here serve the draw
+  that has gone longest without claiming a row first. Only a draw that claimed
+  something gives up its place: one passed over because its resource was at
+  capacity, or because nothing of its was queued, is still first when that
+  changes. A draw waiting on a resource at capacity is also left out of the
+  probe's name filter, so work this worker cannot start right now does not open
+  a transaction on every poll for the length of the call holding the resource.
+  A handler may be registered while the worker runs: the draws are rebuilt from
+  the registrations, and a handler, `batch` or `resource` given then binds the
+  tasks claimed from the next poll on — a task a claim already in flight took
+  was claimed under the registrations that claim started with, and is split
+  into calls, charged to a resource and run by them.
 - A batch is **never padded**: a chunk goes to the handler at whatever size the
   claim produced. Waiting to fill one would trade latency for a batch size the
   backlog will supply on its own when it is large enough to matter.
