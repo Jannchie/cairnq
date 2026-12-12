@@ -1,0 +1,51 @@
+{
+  "name": "worker_presence",
+  "description": "A worker's report lists it with the queues and names it serves; a later report replaces what it serves but keeps when it started; has_worker answers per name and, when asked, per queue; a worker that says it is gone is delisted at once",
+  "steps": [
+    { "op": "list_workers", "expect": { "length": 0 } },
+    { "op": "has_worker", "args": { "name": "a" }, "save": "nobody" },
+    { "op": "expect", "target": "$nobody", "equalsRef": false },
+
+    { "op": "worker_beat", "args": { "worker_id": "w1", "queues": ["q1", "q2"], "names": ["a", "b"], "ttl_ms": 60000 }, "save": "first",
+      "expect": { "equals": { "worker_id": "w1", "queues": ["q1", "q2"], "names": ["a", "b"] }, "notNull": ["started_at_ms", "heartbeat_at_ms", "alive_until_ms"] } },
+    { "op": "expect", "target": "$first.alive_until_ms", "greaterThanRef": "$first.heartbeat_at_ms" },
+
+    { "op": "list_workers", "save": "listed", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$listed.0", "equals": { "worker_id": "w1", "queues": ["q1", "q2"], "names": ["a", "b"] } },
+
+    { "op": "has_worker", "args": { "name": "a" }, "save": "byName" },
+    { "op": "expect", "target": "$byName", "equalsRef": true },
+    { "op": "has_worker", "args": { "name": "b", "queue": "q2" }, "save": "byNameAndQueue" },
+    { "op": "expect", "target": "$byNameAndQueue", "equalsRef": true },
+    { "op": "has_worker", "args": { "name": "a", "queue": "q3" }, "save": "otherQueue" },
+    { "op": "expect", "target": "$otherQueue", "equalsRef": false },
+    { "op": "has_worker", "args": { "name": "c" }, "save": "otherName" },
+    { "op": "expect", "target": "$otherName", "equalsRef": false },
+
+    { "op": "worker_beat", "args": { "worker_id": "w2", "queues": ["q3"], "names": ["c"], "ttl_ms": 60000 } },
+    { "op": "list_workers", "save": "two", "expect": { "length": 2 } },
+    { "op": "expect", "target": "$two.0", "equals": { "worker_id": "w1" } },
+    { "op": "expect", "target": "$two.1", "equals": { "worker_id": "w2" } },
+    { "op": "has_worker", "args": { "name": "c", "queue": "q3" }, "save": "second" },
+    { "op": "expect", "target": "$second", "equalsRef": true },
+    { "op": "has_worker", "args": { "name": "c", "queue": "q1" }, "save": "crossed" },
+    { "op": "expect", "target": "$crossed", "equalsRef": false },
+
+    { "op": "sleep", "args": { "ms": 20 } },
+    { "op": "worker_beat", "args": { "worker_id": "w1", "queues": ["q1"], "names": ["a"], "ttl_ms": 60000 }, "save": "again",
+      "expect": { "equals": { "worker_id": "w1", "queues": ["q1"], "names": ["a"], "started_at_ms": "$first.started_at_ms" } } },
+    { "op": "expect", "target": "$again.heartbeat_at_ms", "greaterThanRef": "$first.heartbeat_at_ms" },
+    { "op": "has_worker", "args": { "name": "b" }, "save": "dropped" },
+    { "op": "expect", "target": "$dropped", "equalsRef": false },
+    { "op": "list_workers", "expect": { "length": 2 } },
+
+    { "op": "worker_gone", "args": { "worker_id": "w1" }, "save": "gone", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$gone.0", "equalsRef": "w1" },
+    { "op": "list_workers", "save": "left", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$left.0", "equals": { "worker_id": "w2" } },
+    { "op": "has_worker", "args": { "name": "a" }, "save": "afterGone" },
+    { "op": "expect", "target": "$afterGone", "equalsRef": false },
+
+    { "op": "worker_gone", "args": { "worker_id": "w1" }, "expect": { "length": 0 } }
+  ]
+}

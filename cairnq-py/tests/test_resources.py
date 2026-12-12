@@ -18,7 +18,7 @@ import asyncio
 
 import pytest
 
-from cairnq import Worker
+from cairnq import SQLiteStore, Worker
 
 from .helpers import all_terminal, wait_for
 
@@ -243,6 +243,238 @@ async def test_the_units_come_back_when_a_call_fails(client, db_path):
     assert ran == 3, "the failing name leaked its resource units"
     assert all(t.status == "failed" for i, t in tasks.items() if t.name == "boom")
     assert all(t.status == "succeeded" for i, t in tasks.items() if t.name == "after")
+
+
+async def test_a_saturated_resource_does_not_idle_the_slots_above_it(client, db_path):
+    """The configuration the README recommends for a GPU worker — more
+    concurrency than the resource has capacity — with nothing submitted while it
+    runs, so no store notification can paper over a missed wakeup. Each handover
+    has to come from the release itself: at the default 500ms poll, waiting for
+    the next poll instead makes 20 calls of 20ms take ten seconds."""
+    worker = Worker.sqlite(db_path, concurrency=2, resources={"gpu": 1})
+
+    @worker.task("render", resource="gpu")
+    async def render(ctx, payload):
+        await asyncio.sleep(0.02)
+
+    ids = [(await client.submit("render", {})).id for _ in range(20)]
+    started = asyncio.get_running_loop().time()
+    async with worker.background():
+        await wait_for(lambda: all_terminal(client, ids), timeout_s=15.0)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 3.0, f"calls were paced by the poll interval ({elapsed:.2f}s)"
+
+
+async def test_two_names_on_a_capacity_1_resource_alternate(client, db_path):
+    """Regression: the order used to turn on every poll, including the ones that
+    drew nothing. With a spare concurrency slot there is exactly one such poll
+    per call (the resource is full), so the order turned twice per call and came
+    back to where it started — `render` ran until its backlog was gone and
+    `compare` did not run at all."""
+    worker = Worker.sqlite(
+        db_path, poll_interval_ms=20, concurrency=2, resources={"gpu": 1}
+    )
+    order: list[str] = []
+
+    def member(name: str):
+        async def handler(ctx, payload):
+            order.append(name)
+            await asyncio.sleep(0.01)
+
+        return handler
+
+    for name in ("render", "compare"):
+        worker.register(name, member(name), resource="gpu")
+
+    ids = [(await client.submit("render", {})).id for _ in range(6)]
+    ids += [(await client.submit("compare", {})).id for _ in range(6)]
+    await _drain(client, ids, worker)
+
+    assert order == ["render", "compare"] * 6
+
+
+async def test_a_name_passed_over_keeps_its_turn_while_others_draw(client, db_path):
+    """The order is "longest without a draw first", not a cursor that moves
+    whenever anything is drawn: `thumbnail` takes rows on polls where the GPU is
+    full, and those draws must not use up `compare`'s turn at it."""
+    worker = Worker.sqlite(
+        db_path, poll_interval_ms=20, concurrency=2, resources={"gpu": 1}
+    )
+    order: list[str] = []
+
+    def member(name: str):
+        async def handler(ctx, payload):
+            order.append(name)
+            await asyncio.sleep(0.025)
+
+        return handler
+
+    for name in ("render", "compare"):
+        worker.register(name, member(name), resource="gpu")
+
+    @worker.task("thumbnail")
+    async def thumbnail(ctx, payload):
+        await asyncio.sleep(0.005)
+
+    ids = [(await client.submit("render", {})).id for _ in range(5)]
+    ids += [(await client.submit("compare", {})).id for _ in range(5)]
+    ids += [(await client.submit("thumbnail", {})).id for _ in range(30)]
+    await _drain(client, ids, worker)
+
+    assert order == ["render", "compare"] * 5
+
+
+async def test_work_behind_a_full_resource_opens_no_claim_transaction(client, db_path):
+    """Every source is waiting on the GPU, so the queued row is not claimable by
+    this worker and the read-only probe has to say so: a transaction per poll to
+    draw nothing is a write lock taken on SQLite, and on Postgres a
+    recover_leases plus one statement per name, for the whole of every call."""
+    sessions = 0
+
+    class Counting(SQLiteStore):
+        async def claim_session(self, *, plan, **kwargs):
+            async def counted(claim, heads):
+                nonlocal sessions
+                sessions += 1
+                return await plan(claim, heads)
+
+            return await super().claim_session(plan=counted, **kwargs)
+
+    worker = Worker(
+        Counting(db_path),
+        ["default"],
+        poll_interval_ms=5,
+        concurrency=2,
+        resources={"gpu": 1},
+    )
+
+    @worker.task("render", resource="gpu")
+    async def render(ctx, payload):
+        await asyncio.sleep(0.15)
+
+    ids = [(await client.submit("render", {})).id for _ in range(2)]
+    try:
+        await _drain(client, ids, worker)
+    finally:
+        await worker.close()
+
+    # One transaction per call, where every poll that found the resource full
+    # used to open another.
+    assert sessions == 2
+
+
+async def test_a_handler_registered_during_a_claim_keeps_its_resource_ceiling(client, db_path):
+    """Registering replaces the worker's draws. A claim that was in flight
+    when that happened used to put its old draw back beside the new ones, and
+    the old one knew nothing of the resource the name had just been given."""
+    live = peak = 0
+
+    async def render(ctx, payload):
+        nonlocal live, peak
+        if payload.get("early"):
+            # Claimed before the name had a resource, so it holds no unit of one.
+            return
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.1)
+        live -= 1
+
+    class RegistersMidClaim(SQLiteStore):
+        done = False
+
+        async def claim_session(self, *, plan, **kwargs):
+            async def during(claim, heads):
+                async def claiming(names, limit):
+                    rows = await claim(names, limit)
+                    if rows and not self.done:
+                        self.done = True
+                        worker.register("render", render, resource="gpu")
+                    return rows
+
+                return await plan(claiming, heads)
+
+            return await super().claim_session(plan=during, **kwargs)
+
+    store = RegistersMidClaim(db_path)
+    worker = Worker(
+        store, ["default"], poll_interval_ms=10, concurrency=4, resources={"gpu": 1}
+    )
+    worker.register("render", render)
+
+    ids = [(await client.submit("render", {"early": True})).id]
+    try:
+        async with worker.background():
+            await wait_for(lambda: _is(store.done), timeout_s=5.0)
+            ids += [(await client.submit("render", {})).id for _ in range(3)]
+            await wait_for(lambda: all_terminal(client, ids), timeout_s=5.0)
+    finally:
+        await worker.close()
+
+    assert peak == 1
+
+
+async def test_what_a_claim_took_runs_under_the_registration_it_was_drawn_with(
+    client, db_path
+):
+    """The draw was sized for one batch of four on a resource with room for
+    one call. Split by a registration made while it was in flight — the same
+    name, no batch — its rows became four calls on that resource."""
+    live = peak = 0
+    batches: list[int] = []
+
+    async def hold():
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0.1)
+        live -= 1
+
+    async def batched(items):
+        batches.append(len(items))
+        await hold()
+
+    async def single(ctx):
+        await hold()
+
+    class RegistersMidClaim(SQLiteStore):
+        done = False
+
+        async def claim_session(self, *, plan, **kwargs):
+            async def during(claim, heads):
+                async def claiming(names, limit):
+                    rows = await claim(names, limit)
+                    if rows and not self.done:
+                        self.done = True
+                        worker.register("render", single, resource="gpu")
+                    return rows
+
+                return await plan(claiming, heads)
+
+            return await super().claim_session(plan=during, **kwargs)
+
+    store = RegistersMidClaim(db_path)
+    worker = Worker(
+        store, ["default"], poll_interval_ms=10, concurrency=4, resources={"gpu": 1}
+    )
+    worker.register("render", batched, batch=4, resource="gpu")
+
+    ids = [(await client.submit("render", {})).id for _ in range(6)]
+    try:
+        async with worker.background():
+            await wait_for(lambda: all_terminal(client, ids), timeout_s=5.0)
+    finally:
+        await worker.close()
+
+    assert await all_terminal(client, ids)
+    # The four the first claim took ran as the batch they were drawn as; the
+    # two left went one at a time to the handler registered since.
+    assert batches == [4]
+    assert peak == 1
+
+
+async def _is(value: bool) -> bool:
+    return value
 
 
 async def test_an_undeclared_resource_is_rejected_at_registration(db_path):

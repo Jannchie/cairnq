@@ -1,0 +1,15 @@
+{
+  "name": "expiry_unclaimed_fails",
+  "description": "A queued task past expires_in_ms is never claimed and ends failed/expired; a task without a deadline, or within it, is claimed as usual",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {}, "expires_in_ms": 60 }, "save": "late", "expect": { "notNull": ["expires_at_ms"] } },
+    { "op": "submit", "args": { "name": "job", "payload": {} }, "save": "plain", "expect": { "isNull": ["expires_at_ms"] } },
+    { "op": "submit", "args": { "name": "job", "payload": {}, "expires_in_ms": 60000 }, "save": "ontime" },
+    { "op": "sleep", "args": { "ms": 200 } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000, "limit": 10 }, "save": "c", "expect": { "length": 2 } },
+    { "op": "get", "args": { "id": "$plain.id" }, "save": "gp", "expect": { "equals": { "status": "running" } } },
+    { "op": "get", "args": { "id": "$ontime.id" }, "save": "go", "expect": { "equals": { "status": "running" } } },
+    { "op": "get", "args": { "id": "$late.id" }, "save": "g", "expect": { "equals": { "status": "failed", "attempt": 0 }, "notNull": ["completed_at_ms"], "isNull": ["worker_id", "lease_until_ms"] } },
+    { "op": "expect", "target": "$g.error", "equals": { "type": "Expired", "code": "expired", "retryable": false } }
+  ]
+}

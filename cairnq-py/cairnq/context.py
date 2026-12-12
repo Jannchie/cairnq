@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ._backoff import DEFAULT_RETRY_BACKOFF_MAX_MS, DEFAULT_RETRY_BACKOFF_MS, fail_delay_ms
+from ._presence import explains_timeout
 from ._wait import DEFAULT_POLL_MS, poll_wait
 from .errors import AlreadySettled, LostLease, as_envelope
 from .models import Task, TaskDef, task_name
@@ -328,7 +329,10 @@ class TaskContext:
             **kwargs,
         )
 
+    @explains_timeout
     async def wait(
-        self, task_id: str, *, timeout_ms: int = 30_000, poll_ms: int = DEFAULT_POLL_MS
+        self, task_id: str | Task, *, timeout_ms: int = 30_000, poll_ms: int = DEFAULT_POLL_MS
     ) -> Task:
-        return await poll_wait(self._store, task_id, timeout_ms=timeout_ms, poll_ms=poll_ms)
+        """Wait for a task — by id, or the task `submit` returned."""
+        waited = task_id if isinstance(task_id, str) else task_id.id
+        return await poll_wait(self._store, waited, timeout_ms=timeout_ms, poll_ms=poll_ms)

@@ -3,7 +3,7 @@
 -- transaction. Mirrors claim.sql's filters, so the probe never promises work
 -- claim will skip. The expired-lease arm stays unfiltered on purpose: recovering
 -- a dead worker's task is every worker's job, whatever names it happens to
--- handle.
+-- handle. So does the expired-deadline arm.
 --
 -- The SQLite twin exists for a reason that does not apply here — keeping idle
 -- workers off the single write lock — and this dialect went without one on that
@@ -37,11 +37,23 @@ select (
           and queue = any(:queues::text[])
           and (:names::text[] is null or name = any(:names::text[]))
           and run_at_ms <= (select (extract(epoch from clock_timestamp()) * 1000)::bigint)
+          and (expires_at_ms is null
+               or expires_at_ms > (select (extract(epoch from clock_timestamp()) * 1000)::bigint))
     )
     or exists (
         select 1 from cairnq_tasks
         where status = 'running'
           and lease_until_ms is not null
           and lease_until_ms <= (select (extract(epoch from clock_timestamp()) * 1000)::bigint)
+    )
+    -- A queued task past its deadline is work too: expire_queued has to turn it
+    -- terminal. Unfiltered like the lease arm, and for the same reason. Served
+    -- by cairnq_tasks_expiry_idx (0012), which is empty unless deadlines are in
+    -- use.
+    or exists (
+        select 1 from cairnq_tasks
+        where status = 'queued'
+          and expires_at_ms is not null
+          and expires_at_ms <= (select (extract(epoch from clock_timestamp()) * 1000)::bigint)
     )
 ) as has_work;

@@ -1,0 +1,13 @@
+{
+  "name": "expiry_skips_recovered",
+  "description": "A task whose lease and deadline both lapsed is requeued by the same claim that recovers it, after that claim's sweep has run: the claim statement itself must pass it over, and the next sweep fails it as expired",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {}, "expires_in_ms": 400, "max_attempts": 3 }, "save": "t" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 100 }, "save": "c1", "expect": { "length": 1 } },
+    { "op": "sleep", "args": { "ms": 700 } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w2", "lease_ms": 5000 }, "save": "c2", "expect": { "length": 0 } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w2", "lease_ms": 5000 }, "save": "c3", "expect": { "length": 0 } },
+    { "op": "get", "args": { "id": "$t.id" }, "save": "g", "expect": { "equals": { "status": "failed", "attempt": 1 } } },
+    { "op": "expect", "target": "$g.error", "equals": { "code": "expired" } }
+  ]
+}
