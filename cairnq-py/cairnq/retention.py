@@ -212,7 +212,12 @@ class RetentionSweeper:
         drain on demand — after a backfill, or from a maintenance command.
 
         A `stop()` (closing the handle) ends it after the statement in
-        flight; it then returns what it had deleted so far."""
+        flight; it then returns what it had deleted so far. Called while a
+        stop is under way it deletes nothing and returns 0: the store is
+        about to be closed, and a sweep that began in the instant between the
+        last one ending and `stop()` returning would run on into it."""
+        if self._stop.is_set():
+            return 0
         self._sweeps += 1
         self._idle.clear()
         try:

@@ -366,6 +366,35 @@ async def test_stop_waits_for_an_on_demand_sweep_and_cuts_it_short():
     assert calls == 1
 
 
+async def test_a_sweep_called_while_the_sweeper_is_stopping_purges_nothing():
+    """stop() waits for the sweeps in flight. One called while it is still
+    waiting would go on purging into the store its caller is about to close —
+    so it does not start, in either SDK."""
+    gate = asyncio.Event()
+    calls = 0
+
+    class Slow:
+        async def purge(self, **_kwargs):
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return []
+
+    sweeper = RetentionSweeper(Slow(), Retention(older_than_ms=0, interval_ms=3_600_000))  # type: ignore[arg-type]
+    first = asyncio.create_task(sweeper.sweep())
+    await asyncio.sleep(0.01)
+    stop = asyncio.create_task(sweeper.stop())
+    await asyncio.sleep(0.01)  # stop() is now waiting on `first`
+
+    assert await asyncio.wait_for(sweeper.sweep(), 1) == 0
+    assert calls == 1
+
+    gate.set()
+    await asyncio.wait_for(stop, 1)
+    await first
+    assert calls == 1
+
+
 async def test_a_stopped_sweeper_still_drains_on_demand():
     """sweep() is documented as a direct call — "after a backfill, or from a
     maintenance command" — and stop() used to leave it crippled.

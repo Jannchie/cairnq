@@ -351,37 +351,54 @@ describe("retention drains", () => {
     expect(calls).toBe(1);
   });
 
-  it("waits for a sweep that was started while it was stopping", async () => {
-    // stop() waited for the sweeps in flight when it looked. One called while
-    // it was still waiting was not among them, and went on purging into the
-    // store its caller was about to close.
+  it("purges nothing for a sweep called while it is stopping", async () => {
+    // stop() waits for the sweeps in flight when it looks. One called while
+    // it is still waiting is not among them, and would go on purging into
+    // the store its caller is about to close — so it does not start.
     const gates: Array<() => void> = [];
-    let inFlight = 0;
+    let calls = 0;
     const slow = {
       purge: async () => {
-        inFlight++;
+        calls++;
         await new Promise<void>((r) => gates.push(r));
-        inFlight--;
         return [];
       },
     } as unknown as TaskStore;
     const sweeper = new RetentionSweeper(slow, { olderThanMs: 0, intervalMs: 3_600_000 });
 
     const first = sweeper.sweep();
+    const stop = sweeper.stop();
+    await new Promise((r) => setTimeout(r, 10)); // stop() is now waiting on `first`
+    expect(await sweeper.sweep()).toBe(0);
+    expect(calls).toBe(1);
+
+    gates[0]();
+    await stop;
+    await first;
+    expect(calls).toBe(1);
+  });
+
+  it("stops under a caller that sweeps until nothing is left", async () => {
+    // `while ((await sweep()) > 0)` over a backlog that never runs dry. Each
+    // sweep cut short by the stop reports what it deleted, the caller asks
+    // again, and a stop that waited for whatever was in flight never ended.
+    const store = {
+      purge: async (input: { limit: number }) => Array.from({ length: input.limit }, (_, i) => `t${i}`),
+    } as unknown as TaskStore;
+    const sweeper = new RetentionSweeper(store, { olderThanMs: 0, intervalMs: 3_600_000, limit: 5 });
+
+    let rounds = 0;
+    const caller = (async () => {
+      while ((await sweeper.sweep()) > 0 && rounds < 10_000) rounds++;
+    })();
+    await new Promise((r) => setTimeout(r, 10));
     let stopped = false;
     const stop = sweeper.stop().then(() => (stopped = true));
-    await new Promise((r) => setTimeout(r, 10)); // stop() is now waiting on `first`
-    const second = sweeper.sweep();
-    gates[0]();
-    await first;
-    await new Promise((r) => setTimeout(r, 20));
-    expect(stopped, "stop() returned with a purge still in flight").toBe(false);
-    expect(inFlight).toBe(1);
-
-    gates[1]();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(stopped, "stop() is still waiting on the caller's sweeps").toBe(true);
     await stop;
-    await second;
-    expect(inFlight).toBe(0);
+    await caller;
+    expect(rounds).toBeLessThan(10_000);
   });
 
   it("ends a drain that is stopped between two batches without another purge", async () => {
