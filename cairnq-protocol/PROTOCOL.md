@@ -330,7 +330,9 @@ attempt or for a retry. `cancel_by_key` takes the same flag.
 **`call` with cancel-on-timeout** is SDK orchestration, not a statement: when the
 wait times out, the SDK issues an ordinary `cancel` (queued → `canceled`, running
 → cancel requested) and then raises the timeout it would have raised anyway,
-carrying the task as that cancel left it.
+carrying the task as that cancel left it — or as it ended, when it settled
+between the timeout and the cancel: the timeout is still what the caller gets,
+with a `succeeded` task's result on the snapshot.
 
 ## Key conflict (`cairnq_task_keys`)
 
