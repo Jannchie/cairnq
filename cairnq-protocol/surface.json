@@ -49,7 +49,7 @@
         "has_worker", "list_workers",
         "get_status", "get_status_by_key", "list", "postgres", "purge",
         "queue_depth", "retry", "retry_by_key", "sqlite", "stats", "store",
-        "submit", "wait", "wait_by_key"
+        "submit", "sweep", "wait", "wait_by_key"
       ],
       "internal": [],
       "only_node": [],

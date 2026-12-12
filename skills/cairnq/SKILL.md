@@ -188,7 +188,10 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
 - **`retention`** on the client sweeps terminal tasks on a schedule for as long
   as the handle is open. Without it nothing removes rows, ever. A number is a
   single cutoff; the same option takes a per-status map or a list of
-  `RetentionRule` (queue/status/name filters) for tiered retention.
+  `RetentionRule` (queue/status/name filters) for tiered retention. The first
+  sweep runs ~30s after the handle opens, then hourly; `sweep()` on the client
+  applies the rules on demand (during `close()` it deletes nothing and returns
+  0, so do not read 0 as "nothing left" while shutting down).
 
 ## The non-obvious rules — where people go wrong
 
