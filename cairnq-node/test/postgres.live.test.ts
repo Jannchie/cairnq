@@ -227,12 +227,24 @@ suite("postgres live", () => {
       onError: (err, info) => errors.push({ err, phase: info.phase }),
     });
     worker.task("ping", () => ({ pong: true }));
+    // Counts the worker going idle: a claim came back empty and nothing is
+    // checked out of its pool until the poll interval has passed.
+    let idles = 0;
+    const loop = worker as unknown as { idle: (...args: unknown[]) => Promise<void> };
+    const idle = loop.idle.bind(worker);
+    loop.idle = (...args) => {
+      idles++;
+      return idle(...args);
+    };
     const result = await worker.background(async () => {
       expect(await client.call("ping", {}, { timeoutMs: 8_000 })).toEqual({ pong: true });
       // The call returning is not the worker being idle: it claims once more
       // as soon as a call ends, and a connection killed inside that claim
-      // reports as phase `claim`. Give that claim time to come back empty.
-      await sleep(300);
+      // reports as phase `claim`. Wait for it to go idle after this point,
+      // rather than for a length of time that claim usually fits in.
+      const seen = idles;
+      await waitFor(() => idles > seen, 6_000);
+      expect(idles).toBeGreaterThan(seen);
       // The worker's idle pooled connections and its LISTEN connection.
       await admin.query(
         "select pg_terminate_backend(pid) from pg_stat_activity " +
@@ -244,7 +256,8 @@ suite("postgres live", () => {
     });
 
     expect(result).toEqual({ pong: true });
-    expect(errors.some((e) => e.phase === "connection")).toBe(true);
+    // The phases, so that a failure says what was reported instead.
+    expect(errors.map((e) => e.phase)).toContain("connection");
   }, 30_000);
 
   it("survives a connection lost between two statements of a transaction", async () => {
