@@ -138,11 +138,17 @@ export class Runner {
           names: "names" in a ? a.names : undefined,
         });
       case "heartbeat":
-        return s.heartbeat({ taskId: a.id, workerId: a.worker_id, leaseMs: a.lease_ms });
+        return s.heartbeat({
+          taskId: a.id,
+          workerId: a.worker_id,
+          attempt: a.attempt,
+          leaseMs: a.lease_ms,
+        });
       case "heartbeat_batch": {
         const ids: string[] = a.ids;
         const renewed = await s.heartbeatBatch({
           taskIds: ids,
+          attempts: a.attempts,
           workerId: a.worker_id,
           leaseMs: a.lease_ms,
         });
@@ -158,23 +164,35 @@ export class Runner {
         return s.progress({
           taskId: a.id,
           workerId: a.worker_id,
+          attempt: a.attempt,
           progress: a.progress ?? null,
           message: a.message ?? null,
         });
       case "succeed":
-        return s.succeed({ taskId: a.id, workerId: a.worker_id, result: a.result });
+        return s.succeed({
+          taskId: a.id,
+          workerId: a.worker_id,
+          attempt: a.attempt,
+          result: a.result,
+        });
       case "complete":
-        return s.complete({ taskId: a.id, workerId: a.worker_id, result: a.result });
+        return s.complete({
+          taskId: a.id,
+          workerId: a.worker_id,
+          attempt: a.attempt,
+          result: a.result,
+        });
       case "fail":
         return s.fail({
           taskId: a.id,
           workerId: a.worker_id,
+          attempt: a.attempt,
           error: a.error,
           retryable: a.retryable,
           delayMs: a.delay_ms,
         });
       case "release":
-        return s.release({ taskId: a.id, workerId: a.worker_id });
+        return s.release({ taskId: a.id, workerId: a.worker_id, attempt: a.attempt });
       case "purge":
         return c.purge({
           olderThanMs: a.older_than_ms,

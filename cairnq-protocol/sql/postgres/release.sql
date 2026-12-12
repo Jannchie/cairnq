@@ -23,7 +23,12 @@
 -- them, as every other requeue does.
 -- Time from the DB clock. The transition to `queued` fires cairnq_queued
 -- (migration 0003), so another worker picks the task up without waiting a poll.
--- params: id, worker_id
+-- Ownership is (running, worker_id, attempt), as in fail.sql — not the lease's
+-- clock. A lease that ran out with nobody having recovered it is still this
+-- attempt's, and a stopping worker whose heartbeat failed is exactly the one
+-- that needs to give the task back rather than leave it to recovery. A caller
+-- that passes no :attempt is checked for (running, worker_id) alone.
+-- params: id, worker_id, attempt (optional)
 update cairnq_tasks
 set
     status = case when cancel_requested_at_ms is not null then 'canceled' else 'queued' end,
@@ -38,5 +43,5 @@ set
 where id = :id
   and status = 'running'
   and worker_id = :worker_id
-  and lease_until_ms > (extract(epoch from now()) * 1000)::bigint
+  and (:attempt::int is null or attempt = :attempt)
 returning *;

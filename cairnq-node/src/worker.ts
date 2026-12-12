@@ -74,8 +74,12 @@ interface Draw {
   calls: [Registration | undefined, Task[]][];
 }
 
-/** Where an error the worker recovered from came from. */
-export type ErrorPhase = "claim" | "execute";
+/**
+ * Where an error the worker recovered from came from. `connection` is an idle
+ * Postgres connection that failed between statements (a server restart, a
+ * failover): nothing was lost with it, and the pool replaces it on demand.
+ */
+export type ErrorPhase = "claim" | "execute" | "connection";
 
 /**
  * Backpressure is accepted here too, not only on CairnQ: a handler spawning
@@ -385,7 +389,12 @@ export class Worker {
     opts: WorkerOptions & { queues?: string[]; max?: number; schema?: string } = {},
   ): Worker {
     const { queues = ["default"], max, schema, ...rest } = opts;
-    const worker = new Worker(new PostgresStore(source, { max, schema }), queues, rest);
+    const store = new PostgresStore(source, {
+      max,
+      schema,
+      onError: (err) => worker.report(err, { phase: "connection" }),
+    });
+    const worker: Worker = new Worker(store, queues, rest);
     worker.ownsStore = true;
     return worker;
   }
@@ -797,8 +806,17 @@ export class Worker {
           ctxs,
         );
       } catch (err) {
-        const outcome = this.outcomeOf(err, tasks[0].name);
-        if (outcome) await this.settleEach(ctxs, (c) => this.safeFail(c, outcome[0], outcome[1]));
+        const [envelope, retryable] = this.outcomeOf(err, tasks[0].name);
+        // A LostLease is about one task: the one whose write was refused, whose
+        // context is flagged by now. Recording anything more for that task
+        // would be refused too, so it is left alone — and it is the only one.
+        // The rest of a batch are not known to have lost theirs and are failed
+        // like the leftovers of any other thrown error (a write the store
+        // refuses in turn for one that has); leaving them as well, which this
+        // used to do, parked every one of them until its lease expired, with an
+        // attempt spent and nothing recorded as to why.
+        const left = err instanceof LostLease ? ctxs.filter((c) => !c.lostLease) : ctxs;
+        await this.settleEach(left, (c) => this.safeFail(c, envelope, retryable));
         return;
       }
       if (result === RELEASED) {
@@ -828,20 +846,14 @@ export class Worker {
   }
 
   /**
-   * How an attempt that ended badly is recorded: [envelope, retryable], or null
-   * when there is nothing to record.
+   * How an attempt that ended badly is recorded: [envelope, retryable].
    *
    * One classifier for both delivery modes, so a handler error cannot mean
-   * different things depending on how its task happened to be delivered. That
-   * includes LostLease, which is not an outcome at all: it means a write through
-   * this context was already rejected, so recording anything more would be
-   * rejected too. Both modes then leave the task alone — the single-task one has
-   * nothing else to do, and a batch lets its remaining tasks fall to lease expiry
-   * and redelivery rather than stamping them with a failure the handler never
-   * reported.
+   * different things depending on how its task happened to be delivered. A
+   * LostLease is classified like any other error; which tasks it is recorded
+   * *for* is the caller's decision — see runCall.
    */
-  private outcomeOf(err: unknown, name: string): [Record<string, unknown>, boolean] | null {
-    if (err instanceof LostLease) return null;
+  private outcomeOf(err: unknown, name: string): [Record<string, unknown>, boolean] {
     // Retryable, so backoff / maxAttempts / cancel-wins all apply exactly as for
     // a thrown error.
     if (err instanceof AttemptTimeout) return [timeoutEnvelope(name, err.maxRunMs), true];
@@ -878,7 +890,12 @@ export class Worker {
     try {
       // complete (not succeed): finalizes as canceled if a cancel was requested
       // while the handler ran, else succeeded.
-      await this.store.complete({ taskId: ctx.taskId, workerId: this.ownId, result });
+      await this.store.complete({
+        taskId: ctx.taskId,
+        workerId: this.ownId,
+        attempt: ctx.attempt,
+        result,
+      });
       ctx.markSettled();
     } catch (err) {
       if (err instanceof LostLease) {
@@ -1025,6 +1042,7 @@ export class Worker {
         try {
           const renewed = await this.store.heartbeatBatch({
             taskIds: live.map((c) => c.taskId),
+            attempts: live.map((c) => c.attempt),
             workerId: this.ownId,
             leaseMs,
           });
@@ -1058,7 +1076,11 @@ export class Worker {
    */
   private async safeRelease(ctx: TaskContext): Promise<void> {
     try {
-      await this.store.release({ taskId: ctx.taskId, workerId: this.ownId });
+      await this.store.release({
+        taskId: ctx.taskId,
+        workerId: this.ownId,
+        attempt: ctx.attempt,
+      });
     } catch (err) {
       if (!(err instanceof LostLease)) throw err;
     } finally {
@@ -1075,6 +1097,7 @@ export class Worker {
       await this.store.fail({
         taskId: ctx.taskId,
         workerId: this.ownId,
+        attempt: ctx.attempt,
         error: envelope,
         retryable,
         delayMs: failDelayMs(ctx.attempt, retryable, this.backoffMs, this.backoffMaxMs),

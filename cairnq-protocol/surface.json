@@ -77,7 +77,7 @@
 
     "TaskContext": {
       "shared": [
-        "attempt", "canceled", "correlation_id", "fail", "heartbeat", "lost_lease",
+        "attempt", "canceled", "correlation_id", "fail", "heartbeat", "lost_lease", "max_attempts",
         "metadata", "name", "payload", "progress", "queue", "root_id", "settled",
         "stopping", "submit", "succeed", "succeed_in", "task_id", "wait", "worker_id"
       ],
@@ -100,6 +100,7 @@
   "modules": {
     "shared": [
       "AlreadyExists",
+      "AlreadySettled",
       "CairnQ",
       "CairnQError",
       "Conflict",

@@ -35,7 +35,7 @@ from cairnq import TaskFailed, TaskTimeout
 try:
     result = await tasks.call("create_summary", {"text": text}, timeout_ms=10_000)
 except TaskFailed as e:
-    log(e.code, e.message, e.retryable)   # envelope fields, no e.error["code"] digging
+    log(e.task_id, e.code, e.message, e.retryable)   # envelope fields, no e.error["code"] digging
 except TaskTimeout as e:
     # The task keeps running — resume the wait instead of submitting again.
     result = await tasks.wait(e.task_id, timeout_ms=60_000)

@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from cairnq import LostLease, TaskError, Worker
+from cairnq import AlreadySettled, LostLease, TaskError, Worker
 
 from .helpers import all_terminal, wait_for
 
@@ -545,7 +545,8 @@ async def test_writing_after_settling_does_not_look_like_a_lost_lease(backend):
     ones. Without that, `progress()` after a `succeed()` reaches the store, fails
     the ownership check on a terminal row, and reports LostLease — telling the
     handler another worker took its task when it had simply already finished it,
-    and flipping `lost_lease` on the way out."""
+    and flipping `lost_lease` on the way out. It is refused under its own name
+    instead."""
     client = await backend.client()
     worker = backend.worker(poll_interval_ms=20)
     seen: dict[str, Any] = {}
@@ -555,13 +556,64 @@ async def test_writing_after_settling_does_not_look_like_a_lost_lease(backend):
         await ctx.succeed({"ok": True})
         try:
             await ctx.progress(0.5, "too late")
-        except LostLease:
-            seen["raised"] = True
+        except Exception as exc:  # noqa: BLE001 - the type is the assertion
+            seen["raised"] = exc
         seen["lost_lease"] = ctx.lost_lease
 
     ids = [(await client.submit("early", {})).id]
     tasks = await _drain(client, ids, worker)
 
-    assert seen["raised"] is True  # the write is refused, as before
-    assert seen["lost_lease"] is False  # but the lease state is not corrupted
+    assert isinstance(seen["raised"], AlreadySettled)  # the write is refused
+    assert not isinstance(seen["raised"], LostLease)  # but not as a lost lease
+    assert seen["lost_lease"] is False  # and the lease state is not corrupted
     assert tasks[ids[0]].status == "succeeded"
+
+
+async def test_a_lost_lease_is_confined_to_the_task_that_lost_it(backend):
+    """One task of a batch loses its lease and the handler lets the LostLease
+    out. That says something about one task. The worker used to read it as
+    "record nothing for this call": the neighbours, still leased and now without
+    a heartbeat, sat `running` until the lease ran out, each paying an attempt,
+    with no error to say why. A 60s lease makes that visible — nothing here can
+    go terminal by expiry within the test."""
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, concurrency=2, lease_ms=60_000)
+
+    @worker.task("embed", batch=3)
+    async def embed(items):
+        # Stand in for another worker having taken items[0]: the row leaves
+        # `running` behind this context's back, so its next write is refused.
+        await client.store.succeed(
+            task_id=items[0].task_id, worker_id=worker.worker_id, result={"by": "someone else"}
+        )
+        await items[0].progress(0.5)  # raises LostLease, uncaught
+
+    ids = [(await client.submit("embed", {}, max_attempts=1)).id for _ in range(3)]
+    tasks = await _drain(client, ids, worker)
+
+    assert sorted(t.status for t in tasks.values()) == ["failed", "failed", "succeeded"]
+    for task in tasks.values():
+        if task.status == "failed":
+            assert task.error["type"] == "LostLease"
+            assert task.attempt == 1
+
+
+async def test_writing_to_a_settled_task_fails_the_rest_of_the_batch(backend):
+    """The deterministic version of the same hole: `progress()` on an item the
+    handler already succeeded used to raise LostLease, and so abandoned the whole
+    batch on every delivery — one task advancing per lease period."""
+    client = await backend.client()
+    worker = backend.worker(poll_interval_ms=20, concurrency=2, lease_ms=60_000)
+
+    @worker.task("embed", batch=3)
+    async def embed(items):
+        await items[0].succeed({"ok": True})
+        await items[0].progress(1.0)  # raises AlreadySettled, uncaught
+
+    ids = [(await client.submit("embed", {}, max_attempts=1)).id for _ in range(3)]
+    tasks = await _drain(client, ids, worker)
+
+    assert sorted(t.status for t in tasks.values()) == ["failed", "failed", "succeeded"]
+    for task in tasks.values():
+        if task.status == "failed":
+            assert task.error["type"] == "AlreadySettled"
