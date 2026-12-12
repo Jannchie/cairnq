@@ -101,6 +101,7 @@ export class Runner {
           metadata: a.metadata,
           correlationId: a.correlation_id,
           delayMs: a.run_at_delay_ms,
+          expiresInMs: a.expires_in_ms,
         });
       case "get":
         return c.get(a.id);
@@ -121,9 +122,9 @@ export class Runner {
           offset: a.offset,
         });
       case "cancel":
-        return c.cancel(a.id);
+        return c.cancel(a.id, { ifQueued: a.if_queued });
       case "cancel_by_key":
-        return c.cancelByKey(a.key);
+        return c.cancelByKey(a.key, { ifQueued: a.if_queued });
       case "retry":
         return c.retry(a.id, { resetAttempt: a.reset_attempt });
       case "retry_by_key":
@@ -138,11 +139,17 @@ export class Runner {
           names: "names" in a ? a.names : undefined,
         });
       case "heartbeat":
-        return s.heartbeat({ taskId: a.id, workerId: a.worker_id, leaseMs: a.lease_ms });
+        return s.heartbeat({
+          taskId: a.id,
+          workerId: a.worker_id,
+          attempt: a.attempt,
+          leaseMs: a.lease_ms,
+        });
       case "heartbeat_batch": {
         const ids: string[] = a.ids;
         const renewed = await s.heartbeatBatch({
           taskIds: ids,
+          attempts: a.attempts,
           workerId: a.worker_id,
           leaseMs: a.lease_ms,
         });
@@ -158,17 +165,29 @@ export class Runner {
         return s.progress({
           taskId: a.id,
           workerId: a.worker_id,
+          attempt: a.attempt,
           progress: a.progress ?? null,
           message: a.message ?? null,
         });
       case "succeed":
-        return s.succeed({ taskId: a.id, workerId: a.worker_id, result: a.result });
+        return s.succeed({
+          taskId: a.id,
+          workerId: a.worker_id,
+          attempt: a.attempt,
+          result: a.result,
+        });
       case "complete":
-        return s.complete({ taskId: a.id, workerId: a.worker_id, result: a.result });
+        return s.complete({
+          taskId: a.id,
+          workerId: a.worker_id,
+          attempt: a.attempt,
+          result: a.result,
+        });
       case "fail":
         return s.fail({
           taskId: a.id,
           workerId: a.worker_id,
+          attempt: a.attempt,
           error: a.error,
           retryable: a.retryable,
           delayMs: a.delay_ms,

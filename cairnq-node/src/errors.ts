@@ -109,7 +109,10 @@ function timeoutDetail(task: Task | null, key: string | null): string {
  * the task the key pointed at, or the key itself when it pointed at nothing —
  * there was no id to report. */
 export class TaskTimeout extends CairnQError {
-  readonly task: Task | null;
+  /** Writable: `call(..., { cancelOnTimeout })` replaces it with the task as
+   * its cancel left it, or as it ended if it settled just before. The
+   * message still describes the state the wait gave up on. */
+  task: Task | null;
   readonly key: string | null;
   constructor(
     public taskId: string,
@@ -130,13 +133,21 @@ export class TaskTimeout extends CairnQError {
 
 /** A waited-on task ended in `failed`. The envelope's fields are unpacked onto the
  * error — read `e.code` / `e.message` / `e.retryable` / `e.details` instead of
- * digging into `e.error` (the raw envelope stays available on `e.error`). */
+ * digging into `e.error` (the raw envelope stays available on `e.error`).
+ *
+ * `taskId` names the task that failed, as it does on TaskCanceled and
+ * TaskTimeout — the handle for `get` or `retry`. It is null only on an error
+ * built from a bare envelope, with no task to name. */
 export class TaskFailed extends CairnQError {
   readonly type: string;
   readonly code: string;
   readonly retryable: boolean;
   readonly details: Record<string, unknown>;
-  constructor(public error: unknown) {
+  readonly taskId: string | null;
+  constructor(
+    public error: unknown,
+    taskId: string | null = null,
+  ) {
     const env = (error ?? {}) as {
       type?: string;
       code?: string;
@@ -150,6 +161,7 @@ export class TaskFailed extends CairnQError {
     this.code = env.code ?? "task_error";
     this.retryable = env.retryable ?? false;
     this.details = env.details ?? {};
+    this.taskId = taskId;
   }
 }
 
@@ -160,11 +172,30 @@ export class TaskCanceled extends CairnQError {
   }
 }
 
-/** A worker write affected 0 rows: the lease expired and was reclaimed. */
+/**
+ * A worker write affected 0 rows: the attempt that made it no longer holds the
+ * task — its lease expired and the task was recovered, and possibly claimed again.
+ */
 export class LostLease extends CairnQError {
   constructor(public taskId: string) {
     super(`lost lease on task ${taskId}`);
     this.name = "LostLease";
+  }
+}
+
+/**
+ * A write through a TaskContext whose task this handler has already settled —
+ * `progress()` or `heartbeat()` after `succeed()` / `fail()`.
+ *
+ * Not a LostLease, which it used to be reported as: nobody took the task, the
+ * handler finished it. The difference matters to a batch, where a lost lease
+ * concerns one task and says nothing about its neighbours. Settling twice is
+ * still a no-op and raises nothing.
+ */
+export class AlreadySettled extends CairnQError {
+  constructor(public taskId: string) {
+    super(`task ${taskId} is already settled; nothing more can be written to it`);
+    this.name = "AlreadySettled";
   }
 }
 
@@ -290,7 +321,10 @@ export type FailReason = string | Error | TaskError | Record<string, unknown>;
  * `item.fail("no source records", { retryable: false })` is the shape the real
  * code wants. A TaskError carries its own retryability and wins over the option;
  * everything else takes the caller's. A ready envelope passes through, which is
- * how the worker hands in the ones it composes itself.
+ * how the worker hands in the ones it composes itself — with any field it left
+ * out filled in as a bare reason's would be, so what is recorded is always a
+ * whole envelope: `ctx.fail({ code: "no_source" })` must not leave a failed
+ * task whose `error.message` is missing.
  */
 export function asEnvelope(
   error: FailReason,
@@ -298,7 +332,10 @@ export function asEnvelope(
 ): [Record<string, unknown>, boolean] {
   if (error instanceof TaskError) return [error.envelope(), error.retryable];
   if (error instanceof Error) return [exceptionEnvelope(error, retryable), retryable];
-  if (typeof error === "object" && error !== null) return [error, retryable];
+  if (typeof error === "object" && error !== null) {
+    const given = Object.fromEntries(Object.entries(error).filter(([, v]) => v != null));
+    return [{ ...new TaskError("task failed", { retryable }).envelope(), ...given }, retryable];
+  }
   // A bare reason is a TaskError in everything but the throwing, so let
   // TaskError own its own type/code defaults rather than restating them.
   return [new TaskError(String(error), { retryable }).envelope(), retryable];

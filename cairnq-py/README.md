@@ -32,11 +32,26 @@ from cairnq import TaskFailed, TaskTimeout
 try:
     result = await tasks.call("create_summary", {"text": text}, timeout_ms=10_000)
 except TaskFailed as e:
-    log(e.code, e.message, e.retryable)   # envelope fields, no e.error["code"] digging
+    log(e.task_id, e.code, e.message, e.retryable)   # envelope fields, no e.error["code"] digging
 except TaskTimeout as e:
     # The task keeps running — resume the wait instead of submitting again.
     result = await tasks.wait(e.task_id, timeout_ms=60_000)
     # …or tasks.wait_by_key(key), from a process that never held the id.
+```
+
+Work that is only worth doing if it starts soon:
+
+```python
+# Nobody reads this answer after 2s: never start it late (it ends `failed`,
+# code `expired`), and cancel it if the wait gives up first.
+await tasks.call(
+    "embed.query", {"text": text},
+    timeout_ms=2_000, expires_in_ms=2_000, cancel_on_timeout=True,
+)
+
+# Cancel only if no worker has it — one statement, no read-then-cancel race.
+# None: it is running (left untouched), already finished, or unknown.
+dropped = await tasks.cancel(task.id, if_queued=True)
 ```
 
 Inspect a task by id/key without memorizing status strings:
@@ -59,9 +74,19 @@ summarize = TaskDef[dict, dict]("summarize")
 async def handle(ctx, payload): ...
 
 result = await tasks.call(summarize, {"text": text})
+
+task = await tasks.wait(await tasks.submit(summarize, {"text": text}))  # wait takes the task or its id
+if task.failed and task.error:
+    log(task.error["code"], task.error["message"])   # ErrorEnvelope, a TypedDict
 ```
 
 Opt-in: every API still accepts a plain name string (cross-language callers use it).
+
+With a `TypedDict` payload type, pyright checks a dict literal against it. mypy
+does not use one argument to type another's literal and reports `Cannot infer
+value of type parameter` for `call(embed, {"text": text})`; build the payload
+as its type instead — `call(embed, Embed(text=text))`, or a variable annotated
+`Embed` — and both checkers type the call.
 
 ## Running it in production
 

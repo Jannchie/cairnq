@@ -11,6 +11,7 @@ from .store.pg_executor import ListenUnavailable, PgExecutor, PgSession
 from .store.pg_pool import create_pool_executor
 from .errors import (
     AlreadyExists,
+    AlreadySettled,
     CairnQError,
     LostLease,
     ProtocolVersionMismatch,
@@ -24,7 +25,15 @@ from .errors import (
     TaskFailed,
     TaskTimeout,
 )
-from .models import STATUSES, Task, TaskDef, TaskRef, TaskStatus, is_terminal_status
+from .models import (
+    STATUSES,
+    ErrorEnvelope,
+    Task,
+    TaskDef,
+    TaskRef,
+    TaskStatus,
+    is_terminal_status,
+)
 from .retention import Retention, RetentionRule
 from .store import Conflict, PostgresStore, SQLiteStore, TaskStore
 from .worker import Worker
@@ -43,6 +52,7 @@ __all__ = [
     "Task",
     "TaskDef",
     "TaskRef",
+    "ErrorEnvelope",
     "TaskStatus",
     "STATUSES",
     "is_terminal_status",
@@ -54,6 +64,7 @@ __all__ = [
     "PostgresStore",
     "CairnQError",
     "AlreadyExists",
+    "AlreadySettled",
     "QueueFull",
     "TaskTimeout",
     "TaskFailed",

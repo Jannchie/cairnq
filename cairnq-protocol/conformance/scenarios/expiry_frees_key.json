@@ -1,0 +1,14 @@
+{
+  "name": "expiry_frees_key",
+  "description": "A keyed submit that finds its key on a queued task past its deadline settles that task as expired and treats the key as free, with no worker having swept it",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 1 }, "key": "k", "expires_in_ms": 60 }, "save": "old" },
+    { "op": "sleep", "args": { "ms": 200 } },
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 2 }, "key": "k", "conflict": "reuse" }, "save": "new", "expect": { "equals": { "status": "queued" } } },
+    { "op": "expect", "target": "$new.payload", "equals": { "n": 2 } },
+    { "op": "get", "args": { "id": "$old.id" }, "save": "g", "expect": { "equals": { "status": "failed", "attempt": 0 } } },
+    { "op": "expect", "target": "$g.error", "equals": { "code": "expired" } },
+    { "op": "get_by_key", "args": { "key": "k" }, "save": "k", "expect": { "equals": { "status": "queued" } } },
+    { "op": "expect", "target": "$k.payload", "equals": { "n": 2 } }
+  ]
+}

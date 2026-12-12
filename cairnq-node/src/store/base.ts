@@ -157,11 +157,23 @@ export type Conflict = (typeof CONFLICTS)[number];
  * the key as free again, while `reuse-succeeded` reads a succeeded task as a
  * cached result. Neither ever hands back a failed or canceled one, which would
  * poison the key for every later submit (see PROTOCOL.md "Key conflict").
+ *
+ * A running task whose cancellation has been requested is the same case one
+ * step earlier: cancel wins over every outcome, so it can only end `canceled`,
+ * and handing it back would give the caller a task that is already lost.
  */
-function reusable(conflict: Conflict, status: TaskStatus): boolean {
+function reusable(conflict: Conflict, status: TaskStatus, cancelRequested = false): boolean {
   if (conflict === "replace") return false;
-  if (!isTerminalStatus(status)) return true;
+  if (!isTerminalStatus(status)) return !cancelRequested;
   return conflict === "reuse-succeeded" && status === "succeeded";
+}
+
+/** A subscription to one task going terminal — see `TaskStore.taskDoneWatch`. */
+export interface DoneWatch {
+  /** Resolves when the task may have gone terminal, or after `timeoutMs`. */
+  wait(timeoutMs: number): Promise<void>;
+  /** Stop watching. Required: a watch holds a registration until closed. */
+  close(): void;
 }
 
 /** The queue a submit lands on when it names none. Owned here, where the
@@ -182,6 +194,15 @@ export interface SubmitInput {
   correlationId?: string | null;
   /** Run no earlier than this many ms from now. */
   delayMs?: number;
+  /** Fail the task as `expired` if no worker has started it this many ms from
+   * now. Counted from submit, like `delayMs`, so it must exceed it. */
+  expiresInMs?: number;
+}
+
+export interface CancelOptions {
+  /** Cancel only a task no worker has: a running one is left untouched and
+   * the call resolves null, decided in the same statement as the cancel. */
+  ifQueued?: boolean;
 }
 
 export interface ListInput {
@@ -240,6 +261,18 @@ export const LEASE_EXPIRED_ERROR_JSON = dumpJson(
     type: "LeaseExpired",
     code: "lease_expired",
     message: "task lease expired and max attempts reached",
+    retryable: false,
+  }),
+);
+
+/** What a queued task becomes when its `expiresInMs` passes unclaimed. Not
+ * retryable: the automatic retries are for attempts, and this task never got
+ * one in time. */
+export const EXPIRED_ERROR_JSON = dumpJson(
+  errorEnvelope({
+    type: "Expired",
+    code: "expired",
+    message: "task was not started before its deadline",
     retryable: false,
   }),
 );
@@ -416,6 +449,17 @@ export abstract class TaskStore {
     return new Promise((resolve) => setTimeout(resolve, timeoutMs));
   }
 
+  /**
+   * Start watching `taskId` for its terminal transition, ahead of the first
+   * status read. `wait` is `taskDoneWake` that also returns at once when the
+   * transition was pushed since the previous `wait` returned — which is when the
+   * caller was busy probing, the one moment a wake-only API cannot cover. With
+   * no push channel there is nothing to miss, and this is the plain sleep.
+   */
+  taskDoneWatch(taskId: string): DoneWatch {
+    return { wait: (timeoutMs) => this.taskDoneWake(taskId, timeoutMs), close: () => {} };
+  }
+
   // --------------------------------------------------------------- internals
   /**
    * Whether this store's driver hands JSON columns back as text.
@@ -441,8 +485,19 @@ export abstract class TaskStore {
 
   /**
    * An ownership-checked worker write (heartbeat/progress/succeed/complete/fail).
-   * Each statement's WHERE pins worker_id + a live lease, so 0 rows back means
-   * the lease was lost — every such write reports it the same way.
+   * Each statement's WHERE pins the row to `running`, this worker and — when the
+   * caller names one — this attempt, so 0 rows back means the task is no longer
+   * this attempt's: recovered, re-claimed, or settled. Every such write reports
+   * it the same way.
+   *
+   * The lease's clock is not part of it. A lease that ran out but that nobody
+   * has recovered still belongs to the attempt that held it, and refusing its
+   * write would throw finished work away for a redelivery nobody asked for.
+   * `attempt` is the fence that makes that safe: without it a handler left over
+   * from an earlier attempt could write against a later one claimed under the
+   * same worker id. TaskContext always passes it; it is optional here so a
+   * caller driving the store directly is not broken by its absence, and gets
+   * the (running, worker) check alone.
    */
   private async ownedWrite(name: string, taskId: string, params: Params): Promise<Task> {
     const rows = await this.fetch(name, params);
@@ -484,6 +539,7 @@ export abstract class TaskStore {
       max_attempts: input.maxAttempts ?? 3,
       priority: input.priority ?? 0,
       delay_ms: input.delayMs ?? 0,
+      expires_in_ms: input.expiresInMs ?? null,
       parent_id: input.parentId ?? null,
       root_id: input.rootId ?? id,
       correlation_id: input.correlationId ?? null,
@@ -505,10 +561,19 @@ export abstract class TaskStore {
     if (input.delayMs != null && input.delayMs < 0) {
       throw new Error(`delayMs must be >= 0, got ${input.delayMs}`);
     }
+    // A deadline at or before the task's own start could never be met: the
+    // task would be submitted only to expire. That is a mistake, not a request.
+    if (input.expiresInMs != null && input.expiresInMs <= (input.delayMs ?? 0)) {
+      throw new Error(
+        `expiresInMs must be > delayMs (${input.delayMs ?? 0}), got ${input.expiresInMs}`,
+      );
+    }
     // After validation and before the first write: bad arguments should fail
     // now, not after waiting out a full queue. Reads the resolved queue, so the
     // gate cannot throttle one queue while the row lands on another.
-    if (this.gate) await this.gate.acquire(ins.queue as string);
+    if (await this.gatedInsert(ins.queue as string, key, conflict)) {
+      await this.gate?.acquire(ins.queue as string);
+    }
     if (key === null) return this.toTask((await this.fetch("insert_task", ins))[0]);
 
     // A key makes submit a read-then-write, so it has to be one transaction —
@@ -523,16 +588,41 @@ export abstract class TaskStore {
         // takes no key lock) may have deleted it — cascading the key row away —
         // between our statements' snapshots. A vanished task means the key is
         // free after all, whatever the strategy.
-        const current = (await fetch("get", { id: existing[0].task_id }))[0];
+        let current = (await fetch("get", { id: existing[0].task_id }))[0];
+        // A queued task past its deadline is finished in every way but the
+        // row: no worker will run it, and the sweep that says so runs only
+        // when a worker polls. Settle it here, so the strategy decides on
+        // what the task is — reusing it would hand the caller a task that
+        // can only fail as expired, and replacing it would record a cancel
+        // nobody asked for.
+        if (
+          conflict !== "reject" &&
+          current?.status === "queued" &&
+          current.expires_at_ms != null
+        ) {
+          // This one task, and waiting for its row: the sweep skips a row a
+          // worker is settling right now, which would read back as queued.
+          // The depth gate let this submit through as a reuse; the row it
+          // inserts takes the place of the one settled here, so the queue
+          // is no deeper for it — unless the resubmit names another queue,
+          // which then gets one row the gate did not see (the limit is
+          // soft; see QueueDepthGate).
+          await fetch("expire_one", {
+            id: existing[0].task_id,
+            expired_error: EXPIRED_ERROR_JSON,
+          });
+          current = (await fetch("get", { id: existing[0].task_id }))[0];
+        }
         if (current) {
           if (conflict === "reject") throw new AlreadyExists(key);
-          if (reusable(conflict, current.status as TaskStatus)) return this.toTask(current);
+          const doomed = current.cancel_requested_at_ms != null;
+          if (reusable(conflict, current.status as TaskStatus, doomed)) return this.toTask(current);
           // The strategy declined the recorded task, so the key repoints to the
           // fresh one inserted below. Cancel only what is still live: a terminal
           // task has nothing to stop, and cancelling it would rewrite a settled
           // row (and hand a `canceled` back to whoever is waiting on it).
           if (!isTerminalStatus(current.status as TaskStatus)) {
-            await fetch("cancel", { id: existing[0].task_id });
+            await fetch("cancel", { id: existing[0].task_id, if_queued: false });
           }
         }
       }
@@ -540,6 +630,32 @@ export abstract class TaskStore {
       await fetch("upsert_key", { key, task_id: id });
       return this.toTask(row);
     });
+  }
+
+  /**
+   * Whether this submit has to wait at the depth gate: only if the queue is
+   * gated and the submit is going to add a row to it.
+   *
+   * A keyed submit often adds nothing — `reuse` hands back the task already
+   * under the key, `reject` raises — and making those wait out a full queue
+   * charges a caller for depth it does not add: a de-duplicated resubmit would
+   * block for `maxQueueWaitMs` and then raise QueueFull about a row it was never
+   * going to insert. So the key is looked up first, with the status-only read
+   * — which carries the cancel request too, as a running task that has one is
+   * not handed back and the submit inserts after all.
+   *
+   * It is a hint, not the decision: the transaction in `submit` re-reads under
+   * the key's lock and has the last word. If the task under the key finishes or
+   * is purged in between, the insert that follows was not gated — one row past a
+   * limit that is soft to begin with (see QueueDepthGate).
+   */
+  private async gatedInsert(queue: string, key: string | null, conflict: Conflict): Promise<boolean> {
+    if (this.gate?.limitFor(queue) == null) return false;
+    if (key === null || conflict === "replace") return true;
+    const current = (await this.fetch("get_status_by_key", { key }))[0];
+    if (!current) return true;
+    const doomed = current.cancel_requested_at_ms != null;
+    return conflict !== "reject" && !reusable(conflict, current.status as TaskStatus, doomed);
   }
 
   async get(taskId: string): Promise<Task | null> {
@@ -583,8 +699,22 @@ export abstract class TaskStore {
     return rows.map((r) => this.toTask(r));
   }
 
-  async cancel(taskId: string): Promise<Task | null> {
-    return this.one(await this.fetch("cancel", { id: taskId }));
+  /**
+   * Cancel a task: a queued one ends `canceled` at once, a running one is
+   * asked to stop. Resolves the task as the statement left it, or null if it
+   * was already terminal or does not exist.
+   *
+   * `ifQueued` cancels only a task no worker has. A running task is then left
+   * untouched and the call resolves null, so a non-null answer means the task
+   * is `canceled` and no handler is running it — which is not "never ran": a
+   * task waiting for a retry is queued too, with an attempt behind it. The
+   * check and the cancel are one statement; reading the status first and
+   * cancelling after leaves room for a claim in between.
+   */
+  async cancel(taskId: string, opts: CancelOptions = {}): Promise<Task | null> {
+    return this.one(
+      await this.fetch("cancel", { id: taskId, if_queued: opts.ifQueued ?? false }),
+    );
   }
 
   async retry(taskId: string, opts: { resetAttempt?: boolean } = {}): Promise<Task | null> {
@@ -593,8 +723,8 @@ export abstract class TaskStore {
     );
   }
 
-  async cancelByKey(key: string): Promise<Task | null> {
-    return this.byKey("cancel", key, {});
+  async cancelByKey(key: string, opts: CancelOptions = {}): Promise<Task | null> {
+    return this.byKey("cancel", key, { if_queued: opts.ifQueued ?? false });
   }
 
   async retryByKey(key: string, opts: { resetAttempt?: boolean } = {}): Promise<Task | null> {
@@ -762,12 +892,17 @@ export abstract class TaskStore {
       lease_ms: input.leaseMs ?? 30_000,
       limit: 1,
       lease_expired_error: LEASE_EXPIRED_ERROR_JSON,
+      expired_error: EXPIRED_ERROR_JSON,
     };
     // Before the probe: a push-channel store has to know what this caller waits
     // on from its FIRST claim, not from its first empty poll.
     this.registerWakeable?.(input.queues);
     if (!(await this.hasClaimableWork(base))) return undefined;
     return this.tx(async (fetch) => {
+      // Settle the queued tasks whose deadline has passed. The claims below
+      // skip such rows on their own, so this is about telling whoever waits,
+      // not about keeping the task from running.
+      await fetch("expire_queued", base);
       await fetch("recover_leases", base);
       const heads = async (names: string[]): Promise<Map<string, number>> => {
         if (!names.length) return new Map();
@@ -798,10 +933,16 @@ export abstract class TaskStore {
     });
   }
 
-  async heartbeat(input: { taskId: string; workerId: string; leaseMs?: number }): Promise<Task> {
+  async heartbeat(input: {
+    taskId: string;
+    workerId: string;
+    attempt?: number;
+    leaseMs?: number;
+  }): Promise<Task> {
     return this.ownedWrite("heartbeat", input.taskId, {
       id: input.taskId,
       worker_id: input.workerId,
+      attempt: input.attempt ?? null,
       lease_ms: input.leaseMs ?? 30_000,
     });
   }
@@ -822,12 +963,20 @@ export abstract class TaskStore {
   async heartbeatBatch(input: {
     taskIds: string[];
     workerId: string;
+    /** The attempt each task is held on, parallel to `taskIds`. */
+    attempts?: number[];
     leaseMs?: number;
   }): Promise<Map<string, boolean>> {
     if (!input.taskIds.length) return new Map();
+    if (input.attempts && input.attempts.length !== input.taskIds.length) {
+      throw new Error(
+        `attempts must be parallel to taskIds: ${input.attempts.length} for ${input.taskIds.length}`,
+      );
+    }
     const rows = await this.fetch("heartbeat_batch", {
       ids: input.taskIds,
       worker_id: input.workerId,
+      attempts: input.attempts ?? null,
       lease_ms: input.leaseMs ?? 30_000,
     });
     return new Map(rows.map((r) => [r.id as string, r.cancel_requested_at_ms != null]));
@@ -836,30 +985,44 @@ export abstract class TaskStore {
   async progress(input: {
     taskId: string;
     workerId: string;
+    attempt?: number;
     progress: number | null;
     message: string | null;
   }): Promise<Task> {
     return this.ownedWrite("progress", input.taskId, {
       id: input.taskId,
       worker_id: input.workerId,
+      attempt: input.attempt ?? null,
       progress: input.progress,
       message: input.message,
     });
   }
 
-  async succeed(input: { taskId: string; workerId: string; result: unknown }): Promise<Task> {
+  async succeed(input: {
+    taskId: string;
+    workerId: string;
+    attempt?: number;
+    result: unknown;
+  }): Promise<Task> {
     return this.ownedWrite("succeed", input.taskId, {
       id: input.taskId,
       worker_id: input.workerId,
+      attempt: input.attempt ?? null,
       result: input.result == null ? null : dumpJson(input.result),
       message: null,
     });
   }
 
-  async complete(input: { taskId: string; workerId: string; result: unknown }): Promise<Task> {
+  async complete(input: {
+    taskId: string;
+    workerId: string;
+    attempt?: number;
+    result: unknown;
+  }): Promise<Task> {
     return this.ownedWrite("complete", input.taskId, {
       id: input.taskId,
       worker_id: input.workerId,
+      attempt: input.attempt ?? null,
       result: input.result == null ? null : dumpJson(input.result),
     });
   }
@@ -881,7 +1044,7 @@ export abstract class TaskStore {
    * `fn` must be replayable for the same reason `tx`'s callback must be.
    */
   async completeIn<S, T>(
-    input: { taskId: string; workerId: string },
+    input: { taskId: string; workerId: string; attempt?: number },
     fn: (session: S) => Promise<T>,
   ): Promise<{ task: Task; value: T }> {
     if (!this.txWithSession) {
@@ -895,6 +1058,7 @@ export abstract class TaskStore {
       const rows = await fetch("complete", {
         id: input.taskId,
         worker_id: input.workerId,
+        attempt: input.attempt ?? null,
         result: value == null ? null : dumpJson(value),
       });
       // Rolls back `fn`'s writes along with the settlement that did not land.
@@ -906,6 +1070,7 @@ export abstract class TaskStore {
   async fail(input: {
     taskId: string;
     workerId: string;
+    attempt?: number;
     error: unknown;
     retryable?: boolean;
     delayMs?: number;
@@ -931,6 +1096,7 @@ export abstract class TaskStore {
     return this.ownedWrite("fail", input.taskId, {
       id: input.taskId,
       worker_id: input.workerId,
+      attempt: input.attempt ?? null,
       error,
       retryable: input.retryable !== false,
       delay_ms: input.delayMs ?? 0,

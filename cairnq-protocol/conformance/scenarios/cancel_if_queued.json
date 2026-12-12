@@ -1,0 +1,18 @@
+{
+  "name": "cancel_if_queued",
+  "description": "cancel with if_queued cancels a queued task and leaves a running one untouched (null, no cancel request); without it a running task is asked to stop",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {} }, "save": "tq" },
+    { "op": "cancel", "args": { "id": "$tq.id", "if_queued": true }, "save": "cq", "expect": { "equals": { "status": "canceled" } } },
+
+    { "op": "submit", "args": { "name": "job", "payload": {}, "key": "k-run" }, "save": "tr" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c", "expect": { "length": 1 } },
+    { "op": "cancel", "args": { "id": "$tr.id", "if_queued": true }, "save": "cr", "expect": { "isNull": ["id"] } },
+    { "op": "cancel_by_key", "args": { "key": "k-run", "if_queued": true }, "save": "ck", "expect": { "isNull": ["id"] } },
+    { "op": "get", "args": { "id": "$tr.id" }, "save": "g", "expect": { "equals": { "status": "running" }, "isNull": ["cancel_requested_at_ms"] } },
+    { "op": "cancel", "args": { "id": "$tr.id" }, "save": "cr2", "expect": { "equals": { "status": "running" }, "notNull": ["cancel_requested_at_ms"] } },
+
+    { "op": "submit", "args": { "name": "job", "payload": {}, "key": "k-q" }, "save": "tk" },
+    { "op": "cancel_by_key", "args": { "key": "k-q", "if_queued": true }, "save": "ckq", "expect": { "equals": { "status": "canceled" } } }
+  ]
+}

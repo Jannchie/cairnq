@@ -177,3 +177,32 @@ def test_queue_depth_stays_bounded(planned):
     # the probe is a SEARCH on that prefix rather than a scan of the table is.
     assert "cairnq_tasks_claim" in got, got
     assert "SCAN cairnq_tasks" not in got, f"queue_depth now scans the table: {got}"
+
+
+def test_deleting_a_task_finds_its_keys_by_index(planned):
+    """`on delete cascade` makes every deleted task look up its key rows by
+    `task_id`. SQLite does not index the referencing side of a foreign key
+    itself, and neither does Postgres, so without migration 0011 each task purge
+    removes costs one full read of the key table — 5.25s to purge 1000 tasks
+    behind 100k keys, against 0.006s with the index.
+
+    EXPLAIN does not show the cascade, so this asks about the lookup it runs."""
+    got = " | ".join(
+        r[3]
+        for r in planned.execute(
+            "explain query plan select 1 from cairnq_task_keys where task_id = ?", ("id1",)
+        )
+    )
+    assert "cairnq_task_keys_task_idx" in got, got
+    assert "SCAN cairnq_task_keys" not in got, f"the cascade reads every key: {got}"
+
+
+def test_expiring_queued_tasks_reads_only_rows_with_a_deadline(planned):
+    """expire_queued runs in every claim transaction, deadlines in use or not. It
+    has to cost nothing when no task carries one — which is every installation
+    until someone passes `expires_in_ms` — so it must read migration 0012's
+    partial index, which holds only queued rows that have a deadline, and never
+    walk the queued backlog looking for them."""
+    got = plan(planned, "expire_queued", {"now_ms": 10**12, "expired_error": "{}"})
+    assert "cairnq_tasks_expiry_idx" in got, got
+    assert "SCAN cairnq_tasks" not in got, f"expire_queued scans the table: {got}"
