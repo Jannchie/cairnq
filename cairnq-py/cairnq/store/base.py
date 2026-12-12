@@ -376,7 +376,7 @@ class TaskStore(ABC):
             raise ValueError(f"delay_ms must be >= 0, got {delay_ms}")
         # After validation and before the first write: bad arguments should fail
         # now, not after waiting out a full queue.
-        if self._gate is not None:
+        if self._gate is not None and await self._gated_insert(queue, key, conflict):
             await self._gate.acquire(queue)
         task_id = new_id("task")
         ins = {
@@ -423,6 +423,30 @@ class TaskStore(ABC):
             rows = await fetch("insert_task", ins)
             await fetch("upsert_key", {"key": key, "task_id": task_id})
             return self._to_task(rows[0])
+
+    async def _gated_insert(self, queue: str, key: str | None, conflict: Conflict) -> bool:
+        """Whether this submit has to wait at the depth gate: only if the queue
+        is gated and the submit is going to add a row to it.
+
+        A keyed submit often adds nothing — `reuse` hands back the task already
+        under the key, `reject` raises — and making those wait out a full queue
+        charges a caller for depth it does not add: a de-duplicated resubmit
+        would block for `max_queue_wait_ms` and then raise QueueFull about a row
+        it was never going to insert. So the key is looked up first, with the
+        status-only read.
+
+        It is a hint, not the decision: the transaction in `submit` re-reads
+        under the key's lock and has the last word. If the task under the key
+        finishes or is purged in between, the insert that follows was not gated —
+        one row past a limit that is soft to begin with (see QueueDepthGate)."""
+        if self._gate is None or self._gate.limit_for(queue) is None:
+            return False
+        if key is None or conflict == "replace":
+            return True
+        current = await self.get_status_by_key(key)
+        if current is None:
+            return True
+        return conflict != "reject" and not _reusable(conflict, current.status)
 
     async def get(self, task_id: str) -> Task | None:
         return self._one(await self._fetch("get", {"id": task_id}))

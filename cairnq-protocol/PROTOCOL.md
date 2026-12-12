@@ -707,6 +707,16 @@ CairnQ targets same-host coordination. Know the edges:
   turns concurrent submits into lock contention — a steep price for a bound whose
   whole purpose is approximate. Size the limit for the pushback you want, not as
   a capacity assertion.
+
+  The gate is passed only by a submit that inserts a row. A keyed submit resolves
+  its key first (the status-only read) and skips the gate when `reuse` /
+  `reuse-succeeded` will hand back the recorded task or `reject` will raise:
+  de-duplicated work adds no depth, so a full queue has nothing to push back on.
+  That lookup is a hint taken outside the key's lock; if the recorded task
+  finishes or is purged before the transaction re-reads it, the insert that
+  follows is ungated. That is one row per key each time the race is lost, and
+  it comes on top of the overshoot above rather than out of it: the bound stays
+  soft, by a little more.
 - **No in-database authorization.** Unlike a Postgres role model, any process that
   can open the SQLite file has full read/write access and executes SQL directly.
   Protect the file with OS permissions; treat DB access as full trust.
