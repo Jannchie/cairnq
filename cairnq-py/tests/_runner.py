@@ -133,12 +133,14 @@ class Runner:
             )
         if op == "heartbeat":
             return await s.heartbeat(
-                task_id=a["id"], worker_id=a["worker_id"], lease_ms=a.get("lease_ms", 30_000)
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"),
+                lease_ms=a.get("lease_ms", 30_000),
             )
         if op == "heartbeat_batch":
             ids = a["ids"]
             renewed = await s.heartbeat_batch(
-                task_ids=ids, worker_id=a["worker_id"], lease_ms=a.get("lease_ms", 30_000)
+                task_ids=ids, worker_id=a["worker_id"], attempts=a.get("attempts"),
+                lease_ms=a.get("lease_ms", 30_000),
             )
             # The statement answers with a mapping, which scenarios cannot index
             # by a saved id. Flatten it to the rows that came back, in the order
@@ -148,16 +150,22 @@ class Runner:
             return [{"id": i, "cancel_requested": renewed[i]} for i in ids if i in renewed]
         if op == "progress":
             return await s.progress(
-                task_id=a["id"], worker_id=a["worker_id"],
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"),
                 progress=a.get("progress"), message=a.get("message"),
             )
         if op == "succeed":
-            return await s.succeed(task_id=a["id"], worker_id=a["worker_id"], result=a.get("result"))
+            return await s.succeed(
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"),
+                result=a.get("result"),
+            )
         if op == "complete":
-            return await s.complete(task_id=a["id"], worker_id=a["worker_id"], result=a.get("result"))
+            return await s.complete(
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"),
+                result=a.get("result"),
+            )
         if op == "fail":
             return await s.fail(
-                task_id=a["id"], worker_id=a["worker_id"], error=a["error"],
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"), error=a["error"],
                 retryable=a.get("retryable", True), delay_ms=a.get("delay_ms", 0),
             )
         if op == "release":

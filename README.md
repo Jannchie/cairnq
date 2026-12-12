@@ -130,7 +130,10 @@ for item in items:
 
 Settling twice is a no-op, so there is no `finalized_ids` set to keep. Everything
 else stays per task: each has its own lease, `attempt`, backoff and cancel flag,
-and one shared heartbeat renews only the ones still in play.
+and one shared heartbeat renews only the ones still in play. Errors are per task
+too: a `LostLease` raised through one item leaves the tasks whose lease is gone
+as they are and fails the rest retryably, and a write to an item the handler
+already settled raises `AlreadySettled` instead.
 
 **`concurrency` counts handler calls, not tasks**, so it is independent of batch
 size: a call carrying 256 tasks is one of them, and `batch=256` fills at the
@@ -199,7 +202,10 @@ and a JSON protocol.
 - **Key conflict strategies**: `reuse` (dedupe work in flight), `reuse-succeeded`
   (also serve a finished result as a cache), `reject`, `replace`.
 - **Lease-based claim** with heartbeat and automatic recovery — a crashed worker's
-  task is redelivered after its lease expires. A worker only claims tasks it has a
+  task is redelivered after its lease expires. A task belongs to the attempt that
+  claimed it until it is recovered, so a handler that finishes late keeps its
+  result, and one left over from an earlier attempt cannot write to a later one.
+  A worker only claims tasks it has a
   handler for, so workers with different handler sets share a queue safely — which
   is what makes a Python API and a TypeScript worker on one `default` queue work.
 - **At-least-once execution** (honestly — see below). Retries with jittered
@@ -264,7 +270,10 @@ and a JSON protocol.
 
   The limit is installed on the store, so it holds for every submit — including
   the `ctx.submit` a handler uses to spawn children, which is why `Worker` takes
-  the same option (a worker process has no client handle to have set it).
+  the same option (a worker process has no client handle to have set it). Only
+  a submit that adds a row waits: a keyed submit that `reuse` or
+  `reuse-succeeded` answers with the existing task, or that `reject` turns down,
+  returns at once on a full queue.
 
   `queue_depth(queue, max_depth)` is the same read without the blocking, for a
   producer that would rather shed load than wait. The limit is soft across
@@ -348,7 +357,10 @@ against a newly migrated database keeps working — occasionally slower, never
 wrong. That is what makes a rolling upgrade possible: bring the API process and
 the workers across in whatever order suits you. (Downgrading is the same
 mechanism: migrations are not reversible, and an older SDK simply runs against
-the newer schema.)
+the newer schema.) The one exception is the very first start on an empty
+Postgres database: an SDK from before the cold-start lock does not take it, so
+a fleet that mixes it with newer ones can still fail in `connect()` when they
+all start at once. Let one process connect first, and the rest follow safely.
 
 **A migration that rebuilds an index holds the write lock while it builds.** That
 is the one window an upgrade can be felt in, and it grows with the table — which

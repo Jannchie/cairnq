@@ -61,14 +61,17 @@ TS: `worker.task("summarize", async (ctx, payload) => {…})`, or `worker.task(f
 `resources`, `on_error`. `serve()` owns the process and its signals; `run()` / `background()`
 embed the worker in an event loop you manage.
 
-**`ctx`:** `payload`, `attempt`, `taskId`, `name`, `queue`, `metadata`, `rootId`,
+**`ctx`:** `payload`, `attempt`, `maxAttempts`, `taskId`, `name`, `queue`, `metadata`, `rootId`,
 `correlationId`; `await ctx.progress(value, msg)` (null = leave that field alone);
 `await ctx.canceled()`; `await ctx.submit(name, payload)` for a child task
 (parent/root/correlation wired automatically). Heartbeats are automatic — call
 `ctx.heartbeat()` only if one step outlasts the lease.
 
-`ctx.lostLease` / `ctx.lost_lease` goes true once another worker took the task over
-after this lease expired: nothing written after that is recorded, so a handler with
+`ctx.lostLease` / `ctx.lost_lease` goes true once the task was taken back after
+this lease expired — recovered, and possibly claimed again by another worker or
+by this one. A lease that merely ran out is not lost: until someone recovers the
+task, the attempt still owns it and a late result is kept. Once it is lost,
+nothing written after that is recorded, so a handler with
 real side effects should check it and return. For cancellable I/O, TS exposes
 `ctx.signal` (`AbortSignal`), Python `ctx.lease_lost` (`asyncio.Event`).
 
@@ -95,7 +98,10 @@ retryably, a non-retryable `TaskError` fails them permanently. A returned
 you go with `await item.succeed(result)` / `await item.fail(reason,
 retryable=False)`; settling twice is a no-op, so keep no bookkeeping of your own.
 Everything stays per task — own lease, `attempt`, backoff, cancel flag — and one
-heartbeat covers the batch.
+heartbeat covers the batch. A `LostLease` raised through one item concerns that
+item alone: tasks whose lease is gone are left as they are, the rest are failed
+retryably like the leftovers of any other error. Writing to an item you already
+settled (`progress` after `succeed`) raises `AlreadySettled`, not `LostLease`.
 
 Each name draws its own claim quota, so `batch` and `concurrency` are independent:
 `batch=256` fills at the default `concurrency=1`.
@@ -208,12 +214,17 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   loop until it returns fewer than `limit`).
 - **Blocking work must leave the loop.** The heartbeat renews leases on the
   worker's own event loop, so a handler that blocks it lets its lease expire and
-  its task get recovered *while it is still running*. Python sends **sync
+  its task get recovered *while it is still running* — its result is then kept
+  only if no worker recovered the task first. Python sends **sync
   handlers to a thread** automatically; blocking inside an `async` handler is the
   case nothing can save — keep synchronous work off the loop.
 - **Worker errors are silent unless you ask.** `on_error` / `onError` reports what
   the run loop survived (a claim that threw, a store write that failed while
-  finalizing). Task *failures* go to the DB; these do not.
+  finalizing). Task *failures* go to the DB; these do not. The hook takes two
+  arguments, `(exc, info)` with `info["phase"]` and, for a task, `info["task_id"]`
+  — unlike `Retention`'s one-argument `on_error`. Python rejects any other arity
+  when the worker is built; a hook that raises is logged once to the `cairnq`
+  logger.
 - **No in-DB auth.** Any process that can open the store has full access.
 
 ## SQLite vs Postgres

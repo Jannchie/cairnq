@@ -179,9 +179,37 @@ A worker **leases** a task rather than popping it:
   exists for.
 - `heartbeat` extends `lease_until_ms`. All worker writes
   (`heartbeat/progress/succeed/complete/fail`) are **ownership-checked**:
-  `status='running' AND worker_id=:worker_id AND lease_until_ms > :now_ms`.
-  Zero rows updated ⇒ the lease was lost (expired and reclaimed by another
-  worker) ⇒ the SDK raises `LostLease`.
+  `status='running' AND worker_id=:worker_id AND attempt=:attempt`.
+  Zero rows updated ⇒ this attempt no longer holds the task (it was recovered,
+  and possibly claimed again) ⇒ the SDK raises `LostLease`.
+- **Ownership is the attempt, not the lease's clock.** `lease_until_ms` decides
+  one thing: when `recover_leases` may take a task back. It is not part of the
+  ownership check, so a lease that ran out and that nobody has recovered is still
+  its attempt's: a handler that finished late keeps its result, and a late
+  heartbeat gives the lease a future again, instead of finished work being
+  discarded and run a second time. What ends an attempt's ownership is always a
+  change the triple can see — recovery and a retryable `fail` leave `running`,
+  and the next `claim` increments `attempt`. `attempt` is the part `worker_id`
+  cannot supply: the same worker can lose a task and claim it again, and a
+  handler left over from the first attempt would otherwise pass the check
+  against the second.
+
+  One case the attempt does not tell apart: `retry` with `reset_attempt` starts
+  the count over, so attempt numbers are used a second time. A handler left
+  over from an attempt before the reset passes the check against the attempt
+  of the same number after it, if the same worker claims the task again while
+  that handler is still running and its context has not been flagged — the
+  task ended without it (recovered and failed for good, or canceled), was
+  reset by hand and claimed again, all before that worker's next heartbeat,
+  which is what flags the old context. The lease clock did not close that
+  window either. A caller that resets attempts on tasks whose handlers may
+  still be alive should wait one heartbeat interval of that worker first — a
+  third of its lease.
+- **`:attempt` may be `NULL`, and then the check is `(running, worker_id)`
+  alone.** That is for a caller that holds a task id and a worker id and nothing
+  else — a test, an operator's script. An SDK's worker and task context MUST
+  bind the attempt they claimed; without it a write cannot be told from one made
+  by a later attempt under the same `worker_id`.
 - **`lease_until_ms is not null` if and only if `status = 'running'`.** A lease
   names who is running a task right now, so every exit from `running` clears it —
   `succeed`, `complete` whichever way cancel resolves, all three `fail` branches,
@@ -194,9 +222,12 @@ A worker **leases** a task rather than popping it:
   worker discards the outcome) and exposes the loss on the context —
   `ctx.lostLease` / `ctx.signal` (TS), `ctx.lost_lease` / `ctx.lease_lost`
   (Python). A handler doing real side effects should check it, because the same
-  task is now running elsewhere. Once flagged, the SDK also short-circuits
-  further owned writes locally, without touching the store — necessary, not an
-  optimization: after an abandoned attempt the same worker may re-claim the task
+  task may now be running again — on another worker, or on this one. Once
+  flagged, the SDK also short-circuits further owned writes locally, without
+  touching the store: an attempt the SDK abandoned by itself (`max_run_ms`
+  below) is still the running attempt in the store until the worker's `fail`
+  lands, so only the SDK can refuse its writes. The `attempt` in the ownership
+  check covers what follows: the same worker may re-claim the task
   under the same `worker_id`, and a leftover handler's write would otherwise
   pass the ownership check against the *new* attempt.
 - **A worker that is stopping gives back what it cannot finish.** `release`
@@ -237,7 +268,12 @@ A worker **leases** a task rather than popping it:
   beat actually runs, for one task or many. It is **not** ownership-checked in
   the all-or-nothing sense the singular writes are: ownership is per row, so the
   statement returns the rows this worker still holds and the caller reads the
-  loss off the *absences* rather than off an error. A worker holding 256 leases
+  loss off the *absences* rather than off an error. `:attempts` runs parallel to
+  `:ids` and each row is checked against the attempt named for it, since one
+  worker can hold tasks on different attempts; `NULL` for the whole list checks
+  `(running, worker_id)` alone, as `:attempt` does. Bind every attempt or none:
+  a `NULL` for a single row is not defined, and the dialects differ on it
+  (Postgres leaves that row unchecked, SQLite does not renew it). A worker holding 256 leases
   would otherwise write 256 rows every heartbeat interval — on SQLite, 256 turns
   of the single write lock for work nobody is waiting on. It returns only `id`
   and `cancel_requested_at_ms`, not whole rows: per-task cancellation still rides
@@ -283,7 +319,10 @@ because `BEGIN IMMEDIATE` already serializes every keyed transaction. A new
 dialect MUST ship a `lock_key.sql` with equivalent serialization.
 
 **A purged task frees its key.** The key row cascades away with the task
-(`ON DELETE CASCADE`), so a later keyed submit inserts a new task under that
+(`ON DELETE CASCADE`; the cascade finds it through `cairnq_task_keys_task_idx`,
+migration `0011`, because neither dialect indexes the referencing side of a
+foreign key on its own and each deleted task would otherwise read the whole key
+table), so a later keyed submit inserts a new task under that
 key, whatever the conflict strategy — and an implementation must re-read the
 task inside the keyed transaction, treating a vanished task as "key free"
 (on Postgres a concurrent purge can remove it between the transaction's
@@ -316,8 +355,10 @@ Also worker-side: `release`, which gives a running task back unfinished (see
 "Lease model").
 
 Connect-time, run by both SDKs before any of the above: `protocol_version` (the
-version guard) and `installations` (the schema guard — see "Schema" below).
-Neither is a state transition; both are reads the SDK makes on the way up.
+version guard), `installations` (the schema guard — see "Schema" below) and, on
+Postgres, `lock_migrations` (the cold-start lock — see "Schema" below).
+None is a state transition: the first two are reads the SDK makes on the way up,
+the third a lock held for the length of one transaction.
 
 `stats` is the one aggregate read: task counts grouped by queue and status
 (`stats.sql`). SDKs zero-fill the statuses a queue has no rows in; a queue with
@@ -457,8 +498,22 @@ settle itself is settled by how the call ended.**
 | handler | leftover tasks |
 | --- | --- |
 | returns | `succeeded` |
-| throws / raises anything | retryable `fail`, each with its own backoff |
+| throws / raises anything — Python's `CancelledError` included, when the handler raised it rather than the worker | retryable `fail`, each with its own backoff |
 | throws / raises `TaskError(retryable=false)` | permanent `fail` |
+| throws / raises `LostLease` | retryable `fail` for every task **except those whose lease is lost**, which are left alone |
+
+`LostLease` is the one error that is about a single task. It means a write
+through one context was refused because that task is no longer this worker's,
+so nothing more can be recorded for it — and nothing is. The same holds for
+every context flagged lease-lost by then, whichever of them the error came
+through: the heartbeat may have found several gone. It says nothing about
+the rest of the batch, which are not known to have lost their leases and are
+failed like the leftovers of any other error — a write the store refuses in its
+turn for a task that has lost it since. (An SDK that instead records nothing for the whole
+call leaves them `running` with no heartbeat until each lease expires.) A write
+to a task the handler itself already settled is a different thing and has its
+own error, `AlreadySettled`: the task was finished, not taken, and the context
+is not marked lease-lost.
 
 A returned map of `task_id -> result` fills in results for the leftovers; anything
 else returned is ignored, and unmentioned tasks succeed with no result.
@@ -554,6 +609,18 @@ resolve after the timeout at the latest; the default implementation is a plain
 sleep — polling *is* the wake mechanism. A custom store may override them, but
 nothing may ever *require* a wake to arrive.
 
+A wait loop alternates a status read with a wake, and `cairnq_done` is sent
+once: a task that finishes while the loop is reading has notified nobody by the
+time the loop starts waiting. So `wait` subscribes before it reads —
+`task_done_watch(task_id)` opens a watch whose `wait(timeout)` returns at once
+when the notification arrived since the previous wait returned — and a
+completion that lands mid-read costs one extra read instead of one poll
+interval. A wait that follows a key learns the id from a read, so the read that
+resolves the key (or finds it repointed) is repeated once with the watch open —
+on every store, SQLite included, where it is one extra status read per wait.
+A watch opened before the LISTEN subscription is up is marked when it comes up,
+so its next wait returns at once: what finished in between notified nobody.
+
 Retries carry **exponential backoff with equal jitter**: the window is
 `min(cap, base * 2^(attempt-1))` and a failed attempt is requeued uniformly in
 its upper half, `now + [w/2, w)` (SDK defaults: 1s base, 30s cap, 0 disables).
@@ -618,12 +685,21 @@ exception object:
 ```
 
 SDKs wrap a terminal `failed` task's envelope as `TaskFailed` (both SDKs), with
-the envelope's fields unpacked onto the exception.
+the envelope's fields unpacked onto the exception and the id of the task that
+failed beside them.
 
 Errors the *worker* survives — a `claim` that threw, a store write that failed
 while finalizing — are not task state and never reach the database. They go to the
 SDK's `on_error` / `onError` hook, which is the only place an operator learns a
-worker is limping: the run loop reports and carries on either way.
+worker is limping: the run loop reports and carries on either way. The hook is
+called with the error and `{phase, task_id?}`; an SDK that can check the hook's
+arity up front should refuse one it could not call (Python does, at
+construction), because a hook that fails on every call reports nothing and
+looks the same as a healthy worker. `phase` is `claim` or `execute` in both
+SDKs. The Node SDK adds `connection`, for a pooled Postgres connection lost
+while idle: its driver raises that as an event with no statement to carry it,
+where the Python driver drops the connection silently and has nothing to
+report.
 
 ## Concurrency, limits & security
 
@@ -709,6 +785,16 @@ CairnQ targets same-host coordination. Know the edges:
   turns concurrent submits into lock contention — a steep price for a bound whose
   whole purpose is approximate. Size the limit for the pushback you want, not as
   a capacity assertion.
+
+  The gate is passed only by a submit that inserts a row. A keyed submit resolves
+  its key first (the status-only read) and skips the gate when `reuse` /
+  `reuse-succeeded` will hand back the recorded task or `reject` will raise:
+  de-duplicated work adds no depth, so a full queue has nothing to push back on.
+  That lookup is a hint taken outside the key's lock; if the recorded task
+  finishes or is purged before the transaction re-reads it, the insert that
+  follows is ungated. That is one row per key each time the race is lost, and
+  it comes on top of the overshoot above rather than out of it: the bound stays
+  soft, by a little more.
 - **No in-database authorization.** Unlike a Postgres role model, any process that
   can open the SQLite file has full read/write access and executes SQL directly.
   Protect the file with OS permissions; treat DB access as full trust.
@@ -728,7 +814,7 @@ contract that an existing SDK could get wrong.
 
 Ordinals are **one sequence shared by both dialects**, so a dialect may have no
 file at an ordinal — `0003` is the Postgres-only LISTEN/NOTIFY trigger, and SQLite
-goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009. A migration that closes an ordinal sets
+goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011. A migration that closes an ordinal sets
 `schema_version` to it in *every* dialect it ships in, so the two never report
 different numbers for the same schema. (`0003` predates this rule and sets nothing, which is why both dialects
 read 2 until 0004 takes them to 4.)
@@ -739,3 +825,12 @@ Migrations are applied in filename order and recorded in `cairnq_migrations`
 processes cold-starting on the same database can't both decide a migration is
 unapplied and both run it. Each runs at most once, which is what lets a future
 non-idempotent migration (e.g. `ALTER`) be safe.
+
+On Postgres the table lock cannot cover the ledger's own creation, since it is a
+lock on the table being created, and `create table if not exists` is not safe to
+race: two sessions can both find the name missing, and the loser fails on the
+catalog's unique index rather than being told the table exists. So the ledger —
+and the schema, where the SDK creates one — is created in a transaction that
+first runs `lock_migrations`, a transaction-scoped advisory lock on a fixed key.
+Every SDK must take it through that statement: SDKs locking different keys do
+not exclude each other.

@@ -161,3 +161,39 @@ async def test_an_executor_that_cannot_listen_is_off_for_good():
     assert store._listener_ready() is False
     await store._listener_connecting
     assert store._listener_unavailable is True
+
+
+async def test_the_ledger_is_created_behind_the_cold_start_lock():
+    """The order connect() runs its DDL in, read off a recording executor.
+    `create table if not exists` is not safe to race, and the table lock the
+    migrations take cannot cover a table that does not exist yet — so the
+    advisory lock has to come first, in the same transaction. Dropping it would
+    go unnoticed by the eight-store test more often than not.
+
+    Mirrors cairnq-node/test/pg-executor.test.ts."""
+    pytest.importorskip("asyncpg")
+    from cairnq.store.postgres import PostgresStore
+
+    executor = FakeExecutor()
+    calls = executor.calls
+
+    async def execute(sql: str) -> None:
+        calls.append(sql)
+
+    executor.session.execute = execute
+    store = PostgresStore(executor)
+    await store.connect()
+
+    ledger = next(
+        i for i, c in enumerate(calls) if "create table if not exists cairnq_migrations" in c
+    )
+    assert calls[ledger - 2] == "BEGIN"
+    assert "pg_advisory_xact_lock" in calls[ledger - 1]
+    assert calls[ledger + 1] == "COMMIT"
+
+    # ...and then every migration is check-and-apply under the table lock.
+    first_migration = calls.index("BEGIN", ledger)
+    assert "lock table cairnq_migrations in exclusive mode" in calls[first_migration + 1]
+    assert calls.count("BEGIN") > 1
+    assert calls.count("COMMIT") == calls.count("BEGIN")
+    await store.close()

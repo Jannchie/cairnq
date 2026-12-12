@@ -12,13 +12,19 @@
 -- every payload back on every beat: 256 tasks * 4KB is a megabyte re-read every
 -- lease/3 for the life of the call, and a JSON parse per row to discard it.
 --
+-- Ownership is (running, worker_id, attempt), per row, as in heartbeat.sql —
+-- which is why the attempts travel as an array parallel to the ids: one call can
+-- hold tasks on different attempts. Without :attempts every row is checked for
+-- (running, worker_id) alone; unnest pads the missing array with NULLs.
+--
 -- New lease (now + :lease_ms) and time come from the DB clock.
--- params: ids (text[]), worker_id, lease_ms
-update cairnq_tasks
+-- params: ids (text[]), worker_id, lease_ms, attempts (int[], optional, parallel to ids)
+update cairnq_tasks t
 set lease_until_ms = (extract(epoch from now()) * 1000)::bigint + :lease_ms,
     updated_at_ms = (extract(epoch from now()) * 1000)::bigint
-where id = any(:ids::text[])
-  and status = 'running'
-  and worker_id = :worker_id
-  and lease_until_ms > (extract(epoch from now()) * 1000)::bigint
-returning id, cancel_requested_at_ms;
+from unnest(:ids::text[], :attempts::int[]) as held(id, attempt)
+where t.id = held.id
+  and t.status = 'running'
+  and t.worker_id = :worker_id
+  and (held.attempt is null or t.attempt = held.attempt)
+returning t.id, t.cancel_requested_at_ms;

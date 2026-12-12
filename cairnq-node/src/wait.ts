@@ -1,7 +1,7 @@
 import { TaskTimeout } from "./errors.js";
 import { nowMs } from "./ids.js";
 import { isTerminal, type Task, type TaskRef } from "./models.js";
-import type { TaskStore } from "./store/base.js";
+import type { DoneWatch, TaskStore } from "./store/base.js";
 
 export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 export const DEFAULT_POLL_MS = 100;
@@ -47,6 +47,12 @@ export function nextPollMs(current: number, maxMs: number): number {
  * `wake` is what the loop sleeps on between reads: a store with a push channel
  * (Postgres) cuts it short when the task goes terminal, but the re-probe is the
  * source of truth either way, so a plain sleep is always a correct answer.
+ *
+ * What `wake` must not do is start listening only once it is called. The probe
+ * is a round trip, and a task that finishes during it has already sent its one
+ * notification by the time the loop gets round to waiting — so both callers
+ * hand in a wake backed by a watch opened *before* the probe it follows (see
+ * TaskStore.taskDoneWatch).
  */
 async function poll(
   probe: () => Promise<TaskRef | null>,
@@ -75,15 +81,24 @@ async function poll(
 /** Poll the task's status until terminal or timeout. Returns the terminal Task
  * (any status). Throws TaskTimeout, leaving the task running. `pollMs` is the
  * *first* interval; it backs off towards `maxPollMs`. */
-export function pollWait(store: TaskStore, taskId: string, opts: PollOptions): Promise<Task> {
-  return poll(
-    () => store.getStatus(taskId),
-    () => store.get(taskId),
-    (_ref, ms) => store.taskDoneWake(taskId, ms),
-    taskId,
-    null,
-    opts,
-  );
+export async function pollWait(
+  store: TaskStore,
+  taskId: string,
+  opts: PollOptions,
+): Promise<Task> {
+  const watch = store.taskDoneWatch(taskId);
+  try {
+    return await poll(
+      () => store.getStatus(taskId),
+      () => store.get(taskId),
+      (_ref, ms) => watch.wait(ms),
+      taskId,
+      null,
+      opts,
+    );
+  } finally {
+    watch.close();
+  }
 }
 
 /**
@@ -97,15 +112,39 @@ export function pollWait(store: TaskStore, taskId: string, opts: PollOptions): P
  * exist yet does.
  *
  * There is nothing to subscribe to before the key resolves, so those naps are
- * plain sleeps; once it resolves, the store's push channel applies as usual.
+ * plain sleeps. Once it resolves the task is watched like any other — but the
+ * id only became known from a probe, so that probe ran unwatched: the first
+ * wake after the key resolves (or repoints) opens the watch and returns at once,
+ * and the re-probe that follows is the one taken with the watch in place.
  */
-export function pollWaitByKey(store: TaskStore, key: string, opts: PollOptions): Promise<Task> {
-  return poll(
-    () => store.getStatusByKey(key),
-    () => store.getByKey(key),
-    (ref, ms) => (ref ? store.taskDoneWake(ref.id, ms) : sleep(ms)),
-    key,
-    key,
-    opts,
-  );
+export async function pollWaitByKey(
+  store: TaskStore,
+  key: string,
+  opts: PollOptions,
+): Promise<Task> {
+  let watched: { id: string; watch: DoneWatch } | null = null;
+  const wake = async (ref: TaskRef | null, ms: number): Promise<void> => {
+    if (watched && watched.id !== ref?.id) {
+      watched.watch.close();
+      watched = null;
+    }
+    if (!ref) return sleep(ms);
+    if (!watched) {
+      watched = { id: ref.id, watch: store.taskDoneWatch(ref.id) };
+      return;
+    }
+    return watched.watch.wait(ms);
+  };
+  try {
+    return await poll(
+      () => store.getStatusByKey(key),
+      () => store.getByKey(key),
+      wake,
+      key,
+      key,
+      opts,
+    );
+  } finally {
+    (watched as { watch: DoneWatch } | null)?.watch.close();
+  }
 }
