@@ -71,7 +71,7 @@ pgDescribe("conformance (postgres)", () => {
   });
 
   // Scenarios assume an empty store; a real database is shared across them.
-  beforeEach(() => admin.query("truncate cairnq_tasks, cairnq_task_keys").then(() => undefined));
+  beforeEach(() => admin.query("truncate cairnq_tasks, cairnq_task_keys, cairnq_workers").then(() => undefined));
 
   for (const file of files) {
     it(file.replace(".json", ""), async () => {

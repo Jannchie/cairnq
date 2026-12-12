@@ -30,7 +30,7 @@ async def pg_client():
     client = CairnQ.postgres(DSN)
     await client.connect()  # applies migrations (idempotent)
     admin = await asyncpg.connect(DSN)
-    await admin.execute("truncate cairnq_tasks, cairnq_task_keys")
+    await admin.execute("truncate cairnq_tasks, cairnq_task_keys, cairnq_workers")
     await admin.close()
     try:
         yield client

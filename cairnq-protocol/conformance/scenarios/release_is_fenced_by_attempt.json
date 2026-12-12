@@ -1,6 +1,6 @@
 {
   "name": "release_is_fenced_by_attempt",
-  "description": "release is an owned write like the others: checked by (running, worker_id, attempt), not by the lease's clock. A task whose lease ran out with nobody having recovered it is still given back unpenalized — the case a stopping worker with a failed heartbeat is in — and a release that names an attempt the task has moved past is refused, so what is left of the first attempt cannot hand back the second.",
+  "description": "release is an owned write like the others: checked by (running, worker_id, attempt), not by the lease's clock. A task whose lease ran out with nobody having recovered it is still given back unpenalized — the case a stopping worker with a failed heartbeat is in — and a release that names an attempt the task has moved past through recovery is refused, so what is left of the first attempt cannot hand back the second.",
   "steps": [
     { "op": "submit", "args": { "name": "job", "payload": {}, "queue": "a" }, "save": "a" },
     { "op": "claim", "args": { "queues": ["a"], "worker_id": "w1", "lease_ms": 100 }, "save": "ca", "expect": { "length": 1 } },

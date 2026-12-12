@@ -15,6 +15,7 @@
 import { beforeEach, expect, it } from "vitest";
 
 import { type CairnQ, LostLease, type TaskContext } from "../src/index.js";
+import type { TaskStore } from "../src/store/base.js";
 import { describeBackends } from "./backends.js";
 import { allTerminal, sleep, waitFor } from "./helpers.js";
 
@@ -42,6 +43,16 @@ describeBackends("graceful stop", (backend) => {
       return { late: true };
     });
 
+    // The release names the attempt it gives back: without it the statement
+    // checks the worker id alone, which a later attempt under the same id passes.
+    const releases: Array<number | undefined> = [];
+    const store = (worker as unknown as { store: TaskStore }).store;
+    const release = store.release.bind(store);
+    store.release = (input) => {
+      releases.push(input.attempt);
+      return release(input);
+    };
+
     const task = await client.submit("job", {}, { maxAttempts: 1 });
     const stoppedAt = await worker.background(async () => {
       await waitFor(() => ctx !== undefined, 5_000);
@@ -56,6 +67,7 @@ describeBackends("graceful stop", (backend) => {
     expect(released.status).toBe("queued");
     expect(released.attempt).toBe(0);
     expect(released.worker_id).toBeNull();
+    expect(releases).toEqual([1]);
 
     // The abandoned handler is cut off like one that hit maxRunMs.
     expect(ctx.stopping).toBe(true);

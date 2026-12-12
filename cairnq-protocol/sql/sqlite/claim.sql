@@ -7,6 +7,10 @@
 -- not partition work, so without this a worker claims a task it has no handler
 -- for and fails it permanently — two workers with different handler sets on one
 -- queue would destroy each other's tasks. An empty array claims nothing.
+--
+-- A queued task past its expires_at_ms is never claimed. expire_queued.sql has
+-- normally just turned it terminal in this same transaction; the filter below
+-- is what makes that a guarantee rather than a matter of timing.
 -- params: queues (JSON array text), names (JSON array text or null), now_ms,
 --         worker_id, lease_until_ms, limit
 update cairnq_tasks
@@ -22,6 +26,7 @@ where id in (
       and queue in (select value from json_each(:queues))
       and (:names is null or name in (select value from json_each(:names)))
       and run_at_ms <= :now_ms
+      and (expires_at_ms is null or expires_at_ms > :now_ms)
     -- Ordered by when a task became DUE, not when it was created: see migration
     -- 0008 for why, for what it costs a mixed-version fleet, and for which of
     -- these four statements the index can serve without a sort.

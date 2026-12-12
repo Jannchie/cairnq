@@ -1,0 +1,14 @@
+{
+  "name": "release_past_deadline_expires",
+  "description": "A start deadline holds whenever a task is queued, and a release makes it queued again: a task that started in time, ran past its deadline and was handed back by a stopping worker is not delivered a second time. The next claim's sweep fails it as expired, with the attempt the release handed back still unspent.",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {}, "expires_in_ms": 300, "max_attempts": 1 }, "save": "t" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c1", "expect": { "length": 1 } },
+    { "op": "sleep", "args": { "ms": 500 } },
+    { "op": "get", "args": { "id": "$t.id" }, "expect": { "equals": { "status": "running", "attempt": 1 } } },
+    { "op": "release", "args": { "id": "$t.id", "worker_id": "w1", "attempt": "$c1.0.attempt" }, "expect": { "equals": { "status": "queued", "attempt": 0 } } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w2", "lease_ms": 5000 }, "expect": { "length": 0 } },
+    { "op": "get", "args": { "id": "$t.id" }, "save": "g", "expect": { "equals": { "status": "failed", "attempt": 0 } } },
+    { "op": "expect", "target": "$g.error", "equals": { "code": "expired" } }
+  ]
+}
