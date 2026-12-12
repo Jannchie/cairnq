@@ -382,7 +382,7 @@ class TaskStore(ABC):
     # --------------------------------------------------------------- internals
     async def _owned_write(self, name: str, task_id: str, params: dict[str, Any]) -> Task:
         """An ownership-checked worker write (heartbeat/progress/succeed/complete/
-        fail). Each statement's WHERE pins the row to `running`, this worker and —
+        fail/release). Each statement's WHERE pins the row to `running`, this worker and —
         when the caller names one — this attempt, so 0 rows back means the task is
         no longer this attempt's: recovered, re-claimed, or settled. Every such
         write reports it the same way.
@@ -392,7 +392,7 @@ class TaskStore(ABC):
         write would throw finished work away for a redelivery nobody asked for.
         `attempt` is the fence that makes that safe: without it a handler left
         over from an earlier attempt could write against a later one claimed
-        under the same worker id. TaskContext always passes it; it is optional on
+        under the same worker id. TaskContext and the worker always pass it; it is optional on
         the store so a caller driving it directly is not broken by its absence,
         and gets the (running, worker) check alone."""
         rows = await self._fetch(name, params)

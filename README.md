@@ -259,7 +259,10 @@ and a JSON protocol.
   the worker, which is what `serve()` uses on SIGTERM — stops claiming, flags
   `ctx.stopping` for handlers that want to wind down, and when the grace runs
   out returns unfinished tasks to the queue without charging them an attempt.
-  A deploy no longer fails a `max_attempts=1` task that happened to be running.
+  A deploy no longer fails a `max_attempts=1` task that happened to be running
+  — unless it was submitted with `expires_in_ms` and that deadline has passed
+  by the time it is returned: a start deadline holds for a returned task too,
+  and it ends `expired` instead of running again.
 - **Blocking work is handled.** The heartbeat shares the worker's event loop, so
   a handler that occupies it stops renewing its own lease — the task is recovered
   and redelivered, never lost. Python dispatches **sync handlers to a thread**,

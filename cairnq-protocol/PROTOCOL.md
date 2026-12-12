@@ -206,6 +206,14 @@ A worker **leases** a task rather than popping it:
   window either. A caller that resets attempts on tasks whose handlers may
   still be alive should wait one heartbeat interval of that worker first — a
   third of its lease.
+
+  `release` is the other: it hands the attempt back, so the claim after it
+  counts the same number again, and under the same `worker_id` a write left
+  over from the released attempt would pass the check against the new one.
+  The store does not close that; the SDK does. An SDK MUST flag the context
+  lease-lost before it writes the release, which refuses that attempt's later
+  writes locally, and only a worker that is stopping releases — it claims
+  nothing afterwards, and a worker's id is not used by another instance.
 - **`:attempt` may be `NULL`, and then the check is `(running, worker_id)`
   alone.** That is for a caller that holds a task id and a worker id and nothing
   else — a test, an operator's script. An SDK's worker and task context MUST
@@ -244,6 +252,14 @@ A worker **leases** a task rather than popping it:
   A task with a cancel requested
   goes `canceled` instead, attempt unchanged: cancel wins on this path too.
   On Postgres the requeue fires `cairnq_queued`.
+
+  A start deadline is not lifted. A released task is `queued` again, and
+  `expires_at_ms` holds whenever a task is queued (see "Start deadline"): one
+  that started in time and is released after its deadline is not delivered
+  again and ends `failed` as `expired`, with the attempt it was handed back
+  unspent. So the deploy guarantee above is for tasks without a deadline, or
+  released before it; a task that must survive a deploy however long it ran
+  is submitted without `expires_in_ms`.
 
   SDKs use it from `stop` with a grace period (`graceMs` / `grace_ms`, or the
   worker option `stopGraceMs` / `stop_grace_ms` that `serve`'s signal handling
@@ -320,8 +336,9 @@ not.
   overdue task is every worker's job. `claimable_probe` has an arm for it, so an overdue task alone is enough
   to open the transaction. On Postgres the transition fires `cairnq_done`.
 - The deadline holds **whenever the task is `queued`**, which includes waiting
-  for a retry or for redelivery after lease recovery: a retry that would start
-  past the deadline is not delivered.
+  for a retry, for redelivery after lease recovery, or after a stopping worker
+  gave it back (`release`): a retry that would start past the deadline is not
+  delivered.
 - A **running** task is unaffected. The deadline bounds the wait for a worker,
   not the work; bounding the work is `max_run_ms`.
 - An explicit `retry` clears `expires_at_ms`. The deadline belonged to the

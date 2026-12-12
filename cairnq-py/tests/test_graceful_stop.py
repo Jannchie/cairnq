@@ -44,6 +44,17 @@ async def test_a_handler_that_outlasts_the_grace_period_has_its_task_released(
             seen["cancelled"] = True
             raise
 
+    # The release names the attempt it gives back: without it the statement
+    # checks the worker id alone, which a later attempt under the same id passes.
+    releases: list[dict] = []
+    release = worker._store.release
+
+    async def recording(*args, **kwargs):
+        releases.append(kwargs)
+        return await release(*args, **kwargs)
+
+    worker._store.release = recording
+
     task = await client.submit("job", {}, max_attempts=1)
     async with worker.background():
         await asyncio.wait_for(started.wait(), 5)
@@ -57,6 +68,7 @@ async def test_a_handler_that_outlasts_the_grace_period_has_its_task_released(
     assert released.status == "queued"
     assert released.attempt == 0
     assert released.worker_id is None
+    assert [r.get("attempt") for r in releases] == [1]
 
     # The abandoned handler is cut off like one that hit max_run_ms.
     ctx = seen["ctx"]
