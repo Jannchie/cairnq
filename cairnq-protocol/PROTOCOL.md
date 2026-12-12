@@ -596,7 +596,11 @@ so its next wait returns at once: what finished in between notified nobody.
 With the push live, the poll under a wait on a task id is only a guard against a
 notification that never arrives — a listener connection that died without
 reporting it — so its default ceiling rises from 500ms to 5s, which is then the
-most such a wait can be late by, for a tenth of the reads. That includes a
+most such a wait can be late by, for a tenth of the reads. A listener is proven
+once, when it connects, and nothing sent on it afterwards: one that dies
+without the driver noticing (an idle connection dropped by a NAT or a load
+balancer) leaves every wait in that process on the 5s guard until the
+connection is seen to fail. That includes a
 handler's `ctx.wait`, which takes no `max_poll_ms` / `maxPollMs` to name another
 ceiling with; the client's `wait` and `call` do. The watch reports
 whether it is covered (`live`), and the longer nap is taken only on that word:
@@ -604,12 +608,14 @@ whether it is covered (`live`), and the longer nap is taken only on that word:
 - **Live means shown to deliver, not subscribed.** A LISTEN that was accepted
   proves nothing: a pooler in transaction mode takes it and hands the
   notifications to nobody, and every wait would then be up to 5s late instead
-  of 500ms. Each new listener is therefore sent one notification on
-  `cairnq_done` from another connection, with a payload of the form
-  `probe:<uuid>`, and the push counts as live once the listener has handed it
-  back. One that never does stays on the 500ms ceiling for its lifetime. A
-  store ignores a `cairnq_done` payload that names no task it is waiting on,
-  which is what another store's probe is.
+  of 500ms. Each new listener is therefore sent one notification from another
+  connection, on a channel of its own — **`cairnq_probe`**, payload
+  `probe:<uuid>` — and the push counts as live once the listener has handed
+  it back. One that never does stays on the 500ms ceiling for its lifetime.
+  The probe stays off `cairnq_done` because every payload there is a task id
+  to whoever listens: other SDK versions, and a consumer's own `LISTEN`. A
+  store ignores a probe that is not the one it is waiting for, which is what
+  another store's is.
 - A ceiling the caller names is used as is, pushed or not.
 - The listener must have been up before the status read as well as after it: one
   that came up mid-read may have missed the completion the read did not see

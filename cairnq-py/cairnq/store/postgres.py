@@ -39,6 +39,10 @@ from .base import (
 # Notification channels, emitted by the 0003_notify trigger.
 QUEUED_CHANNEL = "cairnq_queued"
 DONE_CHANNEL = "cairnq_done"
+# Where a listener is sent the proof that it delivers (see _prove_push). A
+# channel of its own: everything on cairnq_done is a task id to whoever listens
+# there, other SDK versions and a consumer's own LISTEN included.
+PROBE_CHANNEL = "cairnq_probe"
 
 # Backoff between attempts to (re)connect the LISTEN connection after a
 # transient failure. Doubles per failure up to the cap; polling covers the gap.
@@ -124,7 +128,8 @@ class PostgresStore(TaskStore):
         self._schema = schema
         self._init_lock = asyncio.Lock()
         self._sql = load_statements("postgres")
-        # LISTEN/NOTIFY state. One dedicated connection listens on both channels
+        # LISTEN/NOTIFY state. One dedicated connection listens on the trigger's
+        # two channels and the probe's
         # (see 0003_notify.sql and the claim_wake/task_done_wake contract on
         # TaskStore). Failure to establish or keep it silently degrades the
         # store to the base class's plain polling.
@@ -447,7 +452,7 @@ class PostgresStore(TaskStore):
                 return
             try:
                 stop = await executor.listen(
-                    (QUEUED_CHANNEL, DONE_CHANNEL),
+                    (QUEUED_CHANNEL, DONE_CHANNEL, PROBE_CHANNEL),
                     self._on_notification,
                     # A dropped listener degrades to polling; the next wake
                     # reconnects.
@@ -502,19 +507,23 @@ class PostgresStore(TaskStore):
 
         There is no timeout to tune. A proof that never arrives leaves the
         push unproven for the life of this listener, and `wait` on the
-        schedule it has without a push. Other stores on the channel see a
-        payload that names no task of theirs and ignore it."""
+        schedule it has without a push. Other stores on the channel hear a
+        payload that is not the one they sent and ignore it."""
         probe = f"probe:{uuid.uuid4()}"
         self._push_proven = False
         self._push_probe = probe
         # Unproven is the safe side: the tighter schedule stays.
         with contextlib.suppress(Exception):
-            await executor.query("select pg_notify($1, $2)", [DONE_CHANNEL, probe])
+            await executor.query("select pg_notify($1, $2)", [PROBE_CHANNEL, probe])
 
     def _on_notification(self, channel: str, payload: str | None) -> None:
-        if channel == DONE_CHANNEL and payload and payload == self._push_probe:
-            self._push_probe = None
-            self._push_proven = self._listener is not None
+        if channel == PROBE_CHANNEL:
+            # Only the proof this listener is waiting for counts: another
+            # store's, or one sent to a listener this store has since
+            # replaced, does not.
+            if payload and payload == self._push_probe:
+                self._push_probe = None
+                self._push_proven = self._listener is not None
             return
         if channel == QUEUED_CHANNEL and payload:
             # Buffered only for a queue someone waits on — see _wakeable_queues.

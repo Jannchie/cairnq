@@ -163,11 +163,21 @@ class _Pushing(FakeExecutor):
         self.proof_gate = proof_gate
         self.listened = 0
         self.sent: list[str] = []
+        #: The channel each proof went out on, parallel to `sent`.
+        self.channels: list[str] = []
+        #: What the last subscription asked to hear.
+        self.subscribed: list[str] = []
         self.drop = lambda: None
         self._notify = None
 
-    async def _listen(self, _channels, on_notify, on_close):
+    def deliver(self, channel: str, payload: str | None = None) -> None:
+        """Hand the listener a notification, as the server would."""
+        if self._notify is not None:
+            self._notify(channel, payload)
+
+    async def _listen(self, channels, on_notify, on_close):
         self.listened += 1
+        self.subscribed = list(channels)
         if self.gate is not None:
             await self.gate.wait()
         self._notify = on_notify
@@ -178,6 +188,7 @@ class _Pushing(FakeExecutor):
         if "pg_notify" in text:
             channel, payload = values
             self.sent.append(payload)
+            self.channels.append(channel)
             if self.proof_gate is not None:
                 await self.proof_gate.wait()
             if self.delivers and self._notify is not None:
@@ -274,9 +285,53 @@ async def test_a_dropped_listener_reconnects_while_its_proof_is_still_out():
     await wait_for(lambda: executor.listened == 2, timeout_s=1.0)
     assert executor.listened == 2
 
+    # What the first listener was sent proves nothing about the second, even
+    # when it turns up on the second's connection.
+    await wait_for(lambda: len(executor.sent) == 2, timeout_s=1.0)
+    executor.deliver(executor.channels[0], executor.sent[0])
+    assert watch.live is False
+
     answer.set()
+    await wait_for(lambda: watch.live, timeout_s=1.0)
+    assert watch.live is True
     watch.close()
     await store.close()
+
+
+async def test_a_postgres_store_proves_itself_on_a_channel_of_its_own():
+    """Everything on cairnq_done is a task id to whoever listens there — other
+    stores, older SDKs, a consumer's own LISTEN. A probe sent on it reached all
+    of them as the id of a task that does not exist."""
+    executor = _Pushing()
+    store = _store(executor)
+    watch = store.task_done_watch("t1")
+    await wait_for(lambda: watch.live)
+    assert executor.channels == ["cairnq_probe"]
+    assert "cairnq_probe" in executor.subscribed
+    assert "cairnq_done" in executor.subscribed
+    watch.close()
+    await store.close()
+
+
+async def test_closing_a_store_ends_a_proof_that_is_still_out():
+    """The proof is a task of its own, so that a listener need not wait for it.
+    A store closed with it pending must not leave it behind, to run its query
+    on an executor that has been closed."""
+    executor = _Pushing(proof_gate=asyncio.Event())  # never answered
+    store = _store(executor)
+    watch = store.task_done_watch("t1")
+    await wait_for(lambda: len(executor.sent) == 1)
+    assert len(executor.sent) == 1
+
+    watch.close()
+    await store.close()
+    await asyncio.sleep(0)
+    pending = [
+        task
+        for task in asyncio.all_tasks()
+        if not task.done() and "_prove_push" in repr(task.get_coro())
+    ]
+    assert pending == []
 
 
 async def test_a_watch_that_does_not_say_whether_it_is_pushed_reads_as_not_pushed(client):

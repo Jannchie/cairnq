@@ -175,13 +175,24 @@ describe("a Postgres watch says whether the push is live", () => {
     } = {},
   ) {
     const { listens = true, delivers = true, gate, proofGate } = opts;
-    const state = { listened: 0, drop: (): void => {}, sent: [] as string[] };
+    const state = {
+      listened: 0,
+      drop: (): void => {},
+      sent: [] as string[],
+      /** The channel each proof went out on, parallel to `sent`. */
+      channels: [] as string[],
+      /** What the last subscription asked to hear. */
+      subscribed: [] as string[],
+      /** Hand the listener a notification, as the server would. */
+      deliver: (channel: string, payload?: string): void => notify?.(channel, payload),
+    };
     let notify: ((channel: string, payload?: string) => void) | null = null;
     const session: PgSession = {
       async query(text: string, values: unknown[] = []): Promise<Row[]> {
         if (/pg_notify/.test(text)) {
           const [channel, payload] = values as [string, string];
           state.sent.push(payload);
+          state.channels.push(channel);
           await proofGate;
           if (delivers) notify?.(channel, payload);
           return [];
@@ -195,8 +206,9 @@ describe("a Postgres watch says whether the push is live", () => {
       exec: session.exec,
       tx: (fn) => fn(session),
       listen: listens
-        ? async (_channels, onNotify, onClose) => {
+        ? async (channels, onNotify, onClose) => {
             state.listened++;
+            state.subscribed = [...channels];
             await gate;
             notify = onNotify;
             state.drop = onClose;
@@ -294,7 +306,31 @@ describe("a Postgres watch says whether the push is live", () => {
     await waitFor(() => state.listened === 2, 1_000);
     expect(state.listened).toBe(2);
 
+    // What the first listener was sent proves nothing about the second, even
+    // when it turns up on the second's connection.
+    await waitFor(() => state.sent.length === 2, 1_000);
+    state.deliver(state.channels[0], state.sent[0]);
+    expect(watch.live).toBe(false);
+
     answer();
+    await waitFor(() => watch.live === true, 1_000);
+    expect(watch.live).toBe(true);
+    watch.close();
+    await store.close();
+  });
+
+  it("proves itself on a channel of its own, off the one that carries task ids", async () => {
+    // Everything on cairnq_done is a task id to whoever listens there —
+    // other stores, older SDKs, a consumer's own LISTEN. A probe sent on it
+    // reached all of them as the id of a task that does not exist.
+    const { executor, state } = pushing();
+    const store = new PostgresStore(executor);
+    await store.connect();
+    const watch = store.taskDoneWatch("t1");
+    await waitFor(() => watch.live === true);
+    expect(state.channels).toEqual(["cairnq_probe"]);
+    expect(state.subscribed).toContain("cairnq_probe");
+    expect(state.subscribed).toContain("cairnq_done");
     watch.close();
     await store.close();
   });

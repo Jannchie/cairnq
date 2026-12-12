@@ -19,6 +19,10 @@ import { createPoolExecutor } from "./pg-pool.js";
 // Notification channels, emitted by the 0003_notify trigger.
 const QUEUED_CHANNEL = "cairnq_queued";
 const DONE_CHANNEL = "cairnq_done";
+// Where a listener is sent the proof that it delivers (see provePush). A
+// channel of its own: everything on cairnq_done is a task id to whoever
+// listens there, other SDK versions and a consumer's own LISTEN included.
+const PROBE_CHANNEL = "cairnq_probe";
 
 // Backoff between attempts to (re)establish the LISTEN subscription after a
 // transient failure. Doubles per failure up to the cap; polling covers the gap.
@@ -103,7 +107,8 @@ export class PostgresStore extends TaskStore {
   private readonly statements: Record<string, string>;
 
   // ------------------------------------------------------- LISTEN/NOTIFY state
-  // The executor subscribes one dedicated connection to both channels (see
+  // The executor subscribes one dedicated connection to the trigger's two
+  // channels and the probe's (see
   // 0003_notify.sql and the claimWake/taskDoneWake contract on TaskStore).
   // Failure to establish or keep it silently degrades the store to the base
   // class's plain polling. Held as the unsubscribe function, not the connection:
@@ -495,7 +500,7 @@ export class PostgresStore extends TaskStore {
       let stop: () => void;
       try {
         stop = await executor.listen(
-          [QUEUED_CHANNEL, DONE_CHANNEL],
+          [QUEUED_CHANNEL, DONE_CHANNEL, PROBE_CHANNEL],
           (channel, payload) => this.onNotification(channel, payload),
           // A dropped listener degrades to polling; the next wake reconnects.
           () => this.dropListener(),
@@ -548,24 +553,28 @@ export class PostgresStore extends TaskStore {
    *
    * There is no timeout to tune. A proof that never arrives leaves the push
    * unproven for the life of this listener, and `wait` on the schedule it has
-   * without a push. Other stores on the channel see a payload that names no
-   * task of theirs and ignore it.
+   * without a push. Other stores on the channel hear a payload that is not
+   * the one they sent and ignore it.
    */
   private async provePush(executor: PgExecutor): Promise<void> {
     const probe = `probe:${randomUUID()}`;
     this.pushProven = false;
     this.pushProbe = probe;
     try {
-      await executor.query("select pg_notify($1, $2)", [DONE_CHANNEL, probe]);
+      await executor.query("select pg_notify($1, $2)", [PROBE_CHANNEL, probe]);
     } catch {
       // Unproven is the safe side: the tighter schedule stays.
     }
   }
 
   private onNotification(channel: string, payload: string | undefined): void {
-    if (channel === DONE_CHANNEL && payload != null && payload === this.pushProbe) {
-      this.pushProbe = null;
-      this.pushProven = this.listener !== null;
+    if (channel === PROBE_CHANNEL) {
+      // Only the proof this listener is waiting for counts: another store's,
+      // or one sent to a listener this store has since replaced, does not.
+      if (payload != null && payload === this.pushProbe) {
+        this.pushProbe = null;
+        this.pushProven = this.listener !== null;
+      }
       return;
     }
     let key: string;
