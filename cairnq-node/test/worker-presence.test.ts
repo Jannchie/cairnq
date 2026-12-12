@@ -29,7 +29,10 @@ let client: CairnQ;
 /** Resolves once `worker` is listed, with its entry. */
 async function listed(worker: Worker) {
   await waitFor(async () => (await client.listWorkers()).some((w) => w.worker_id === worker.workerId));
-  return (await client.listWorkers()).find((w) => w.worker_id === worker.workerId)!;
+  const found = (await client.listWorkers()).find((w) => w.worker_id === worker.workerId);
+  // waitFor gives up without throwing: a worker that never showed up fails here.
+  expect(found, `worker ${worker.workerId} was never listed`).toBeDefined();
+  return found!;
 }
 
 async function timeoutOf(wait: Promise<unknown>): Promise<TaskTimeout> {
