@@ -303,6 +303,40 @@ def test_a_call_cancelled_as_its_wait_gave_up_reads_as_the_loop_shutting_down(mo
         sync.heartbeat()
 
 
+def test_a_call_awaited_on_the_handlers_own_loop_reads_a_cancel_as_the_loop_shutting_down(
+    monkeypatch,
+):
+    # The handler runs a loop of its own and awaits the call from there. The
+    # worker's loop cancelling it on the way down reached that coroutine as a
+    # CancelledError — its own task cancelled, as far as it could tell.
+    import concurrent.futures
+
+    submitted: concurrent.futures.Future = concurrent.futures.Future()
+
+    def submit(coro, loop):
+        coro.close()
+        return submitted
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+
+    class _Ctx:
+        def _on_abort(self, hook):
+            pass
+
+        async def heartbeat(self):
+            return "unused"
+
+    sync = SyncTaskContext(_Ctx(), object())  # type: ignore[arg-type]
+
+    async def work():
+        pending = sync.heartbeat()
+        asyncio.get_running_loop().call_later(0.05, submitted.cancel)
+        await pending
+
+    with pytest.raises(RuntimeError, match="shut down"):
+        asyncio.run(work())
+
+
 async def test_the_sync_context_has_every_public_member_and_none_of_them_is_a_coroutine(backend):
     client = await backend.client()
     await client.submit("job", {})
@@ -336,3 +370,30 @@ async def test_a_blocked_call_gives_up_when_the_loop_it_waits_on_closes(backend)
     with pytest.raises(RuntimeError, match="event loop"):
         await asyncio.to_thread(sync.canceled)
     assert time.monotonic() - started < 3.0
+
+
+async def test_a_call_awaited_on_the_handlers_own_loop_gives_up_when_the_workers_loop_closes(
+    backend,
+):
+    client = await backend.client()
+    await client.submit("job", {})
+    (claimed,) = await client.store.claim(queues=["default"], worker_id="w1", lease_ms=5_000)
+    ctx = TaskContext(client.store, claimed, "w1", 5_000)
+    # The same dead loop, asked from a loop of the handler's own: awaiting the
+    # call there had no look at the loop it was waiting on, and never returned.
+    dead = asyncio.new_event_loop()
+    sync = SyncTaskContext(ctx, dead)
+    asyncio.get_running_loop().call_later(0.2, dead.close)
+
+    def handler():
+        async def work():
+            # Bounded, so that a call that never returns fails here rather
+            # than holding the thread, and the interpreter, for good.
+            return await asyncio.wait_for(sync.canceled(), 3)
+
+        return asyncio.run(work())
+
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="event loop"):
+        await asyncio.to_thread(handler)
+    assert time.monotonic() - started < 2.5

@@ -128,7 +128,8 @@ Two members differ in kind rather than in name. `abort_event` is a
 sleep. `lease_lost` is still the `asyncio.Event`: a thread can read it
 (`ctx.lost_lease`) but not wait on it. A plain function that runs a loop of its
 own (`asyncio.run(work(ctx))`) awaits the methods from that loop as an async
-handler would.
+handler would — every one of them, `canceled()` included: called without
+`await` there, a method hands back an awaitable, which is always truthy.
 
 ## Multi-host
 

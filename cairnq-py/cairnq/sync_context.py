@@ -32,6 +32,8 @@ from .models import Task
 # its caller at once.
 _LOOP_CHECK_S = 0.5
 
+_LOOP_SHUT_DOWN = "the worker's event loop shut down while this call was running"
+
 
 class SyncTaskContext:
     """`TaskContext` for a handler that is a plain function.
@@ -55,7 +57,8 @@ class SyncTaskContext:
     A handler may also run a loop of its own on its thread (`asyncio.run`
     inside the plain function). Code on that loop awaits the methods too:
     each returns an awaitable that completes when the worker's loop has run
-    the call. `abort_event` stays the `threading.Event` there — the worker's
+    the call — so `if ctx.canceled():` without `await` is always true on
+    that loop. `abort_event` stays the `threading.Event` there — the worker's
     `asyncio.Event` belongs to another loop — so wait on it off the loop:
     `await asyncio.to_thread(ctx.abort_event.wait, timeout)`.
     """
@@ -147,7 +150,7 @@ class SyncTaskContext:
             # as it did when a sync handler held the async context. The call
             # still runs on the worker's loop, which owns the store; this is
             # its outcome, awaitable from the loop that asked.
-            return asyncio.wrap_future(future)
+            return here.create_task(self._outcome_elsewhere(future, coro))
         while True:
             try:
                 return future.result(timeout=_LOOP_CHECK_S)
@@ -155,28 +158,50 @@ class SyncTaskContext:
                 # The loop cancelled it on its way down. Not re-raised as it is:
                 # out of a handler's thread a CancelledError reads as the worker
                 # cancelling the call, which is not what happened.
-                raise RuntimeError(
-                    "the worker's event loop shut down while this call was running"
-                ) from None
+                raise RuntimeError(_LOOP_SHUT_DOWN) from None
             except concurrent.futures.TimeoutError:
-                if future.cancelled():
-                    # Cancelled by the loop in the instant after this wait
-                    # gave up: the same shutdown as above, read one line late.
-                    raise RuntimeError(
-                        "the worker's event loop shut down while this call was running"
-                    ) from None
                 if future.done():
-                    # Either the call finished in the instant after this
-                    # wait gave up, or the timeout is the call's own. Its
-                    # outcome says which: the result, or what it raised.
-                    return future.result()
-                if self._loop.is_closed():
-                    # Accepted by a loop that then closed without running it.
-                    # Without this the thread would wait for ever, and the
-                    # interpreter with it.
-                    future.cancel()
-                    with contextlib.suppress(RuntimeError, ValueError):
-                        coro.close()
-                    raise RuntimeError(
-                        "the worker's event loop closed before this call could run"
-                    ) from None
+                    # The call ended in the instant after this wait gave up,
+                    # or the timeout is the call's own. Its outcome says
+                    # which: the result, what it raised, or the same
+                    # shutdown as above read one line late.
+                    try:
+                        return future.result()
+                    except concurrent.futures.CancelledError:
+                        raise RuntimeError(_LOOP_SHUT_DOWN) from None
+                self._give_up_if_closed(future, coro)
+
+    def _give_up_if_closed(
+        self, future: concurrent.futures.Future[Any], coro: Coroutine[Any, Any, Any]
+    ) -> None:
+        """Raise if the worker's loop accepted the call and then closed without
+        running it. Without this whoever waits would wait for ever — a thread,
+        and the interpreter with it."""
+        if not self._loop.is_closed():
+            return
+        future.cancel()
+        with contextlib.suppress(RuntimeError, ValueError):
+            coro.close()
+        raise RuntimeError("the worker's event loop closed before this call could run") from None
+
+    async def _outcome_elsewhere(
+        self, future: concurrent.futures.Future[Any], coro: Coroutine[Any, Any, Any]
+    ) -> Any:
+        """The outcome of a call running on the worker's loop, awaited from a
+        loop of the handler's own — with the blocking path's reading of a
+        worker's loop that shuts down or closes meanwhile."""
+        waiting = asyncio.wrap_future(future)
+        try:
+            while not waiting.done():
+                await asyncio.wait({waiting}, timeout=_LOOP_CHECK_S)
+                if not waiting.done():
+                    self._give_up_if_closed(future, coro)
+        except asyncio.CancelledError:
+            # This side stopped waiting: the call is not wanted any more.
+            waiting.cancel()
+            raise
+        if waiting.cancelled():
+            # Cancelled from the worker's side. Passed on as it is, it would
+            # read to the handler's coroutine as its own task being cancelled.
+            raise RuntimeError(_LOOP_SHUT_DOWN)
+        return waiting.result()
