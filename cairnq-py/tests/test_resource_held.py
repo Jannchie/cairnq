@@ -202,6 +202,7 @@ async def test_what_an_abandoned_thread_returns_is_dropped_without_an_error(clie
         lambda _loop, context: errors.append(repr(context.get("exception") or context["message"]))
     )
     entered = asyncio.Event()
+    proceed = threading.Event()
     returned = threading.Event()
 
     async def rest():
@@ -210,7 +211,8 @@ async def test_what_an_abandoned_thread_returns_is_dropped_without_an_error(clie
     @worker.task("render", resource="gpu")
     def render(ctx):
         loop.call_soon_threadsafe(entered.set)
-        time.sleep(0.3)
+        # Held until the worker has stopped, however long that takes.
+        proceed.wait(5)
         returned.set()
         return rest()
 
@@ -218,8 +220,9 @@ async def test_what_an_abandoned_thread_returns_is_dropped_without_an_error(clie
         await client.submit("render", {})
         async with worker.background():
             await asyncio.wait_for(entered.wait(), 5)
-        # Stopped, and the call given up, with the thread still asleep.
+        # Stopped, and the call given up, with the thread still in the handler.
         assert not returned.is_set()
+        proceed.set()
         await asyncio.to_thread(returned.wait, 5)
         await asyncio.sleep(0.05)
         # An exception nobody retrieved is reported when its task is collected.
