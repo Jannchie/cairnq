@@ -199,6 +199,11 @@ and a JSON protocol.
 - **A wait you can resume.** `wait`/`call` time out without stopping the task, and
   `wait(err.task_id)` — or `wait_by_key(key)` from a process that never held the
   id — picks the same wait back up instead of running the work again.
+- **Work that is only worth doing soon.** `expires_in_ms` on submit: a task no
+  worker started in time is never run and ends `failed` with code `expired`.
+  `cancel(id, if_queued=True)` cancels a task only if no worker has it, in one
+  statement — no read-then-cancel race. `call(..., cancel_on_timeout=True)`
+  cancels the task when the caller stops waiting.
 - **Key conflict strategies**: `reuse` (dedupe work in flight), `reuse-succeeded`
   (also serve a finished result as a cache), `reject`, `replace`.
 - **Lease-based claim** with heartbeat and automatic recovery — a crashed worker's

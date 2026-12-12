@@ -27,6 +27,7 @@ where id in (
       and queue = :queue
       and (:names is null or name in (select value from json_each(:names)))
       and run_at_ms <= :now_ms
+      and (expires_at_ms is null or expires_at_ms > :now_ms)
     -- Ordered by when a task became DUE, not when it was created: see migration
     -- 0008 for why, for what it costs a mixed-version fleet, and for which of
     -- these four statements the index can serve without a sort.

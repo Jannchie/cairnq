@@ -43,6 +43,10 @@ async def _exercise_every_operation(store: RecordingStore) -> None:
     await store.submit(name="job", payload={}, key="k", conflict="reuse")
     await store.submit(name="job", payload={}, key="k", conflict="reuse-succeeded")
     await store.submit(name="job", payload={}, key="k", conflict="replace")
+    # A key on a queued task with a deadline: the submit settles that one task
+    # first (expire_one), overdue or not.
+    await store.submit(name="job", payload={}, key="due", expires_in_ms=60_000)
+    await store.submit(name="job", payload={}, key="due", conflict="reuse")
     await store.get(task.id)
     await store.get_by_key("k")
     await store.get_status(task.id)
@@ -143,6 +147,8 @@ def _derived(supplied: set[str]) -> set[str]:
         out.add("lease_until_ms")
     if "delay_ms" in supplied:
         out.add("run_at_ms")
+    if "expires_in_ms" in supplied:
+        out.add("expires_at_ms")
     if "older_than_ms" in supplied:
         out.add("before_ms")
     return out

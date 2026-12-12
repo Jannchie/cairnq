@@ -98,10 +98,11 @@ running -> failed              (fail, terminal)
 running -> queued              (fail retryable & attempt<max & no pending cancel;
                                 or lease recovery under the same condition)
 queued  -> canceled            (cancel)
+queued  -> failed              (expire_queued, expire_one: `expires_at_ms` passed unclaimed)
 running -> (cancel_requested)  (cancel; cooperative — worker exits via ctx.canceled())
 running -> canceled            (complete / fail / lease recovery, when a cancel
                                 was requested — cancel wins over every outcome)
-failed/canceled -> queued      (retry)
+failed/canceled -> queued      (retry; clears `expires_at_ms`)
 terminal -> (deleted)          (purge, past a retention cutoff)
 ```
 
@@ -265,6 +266,74 @@ A worker **leases** a task rather than popping it:
 > transaction; the handler runs transaction-free; progress/heartbeat/succeed/fail
 > are each their own short write. This keeps SQLite's single-writer limit a non-issue.
 
+## Start deadline and conditional cancel
+
+Three ways to say "this work is only worth doing if it starts soon". They exist
+because the alternative — wait, read the status, cancel if it still says
+`queued` — is two statements with room for a claim between them.
+
+**`expires_in_ms` on `submit`** stamps `expires_at_ms` (migration `0012`; null
+when absent). It is a deadline for being *started*, counted from the submit like
+`delay_ms`, so it must be greater than the delay; SDKs reject a value that is
+not.
+
+- A queued task at or past `expires_at_ms` is **never claimed**: all four claim
+  statements filter on it, so the guarantee does not depend on anything having
+  swept first.
+- `expire_queued` turns such a task terminal: `failed`, with the envelope
+  `{ "type": "Expired", "code": "expired", "retryable": false }` replacing any
+  error a previous attempt recorded, and `attempt` left where it was. Not
+  `canceled` — nobody asked for the task to stop, and a caller has to be able
+  to tell the two apart. It runs at the start of the claim transaction, and
+  like `recover_leases` it is not filtered by queue or name: settling an
+  overdue task is every worker's job. `claimable_probe` has an arm for it, so an overdue task alone is enough
+  to open the transaction. On Postgres the transition fires `cairnq_done`.
+- The deadline holds **whenever the task is `queued`**, which includes waiting
+  for a retry or for redelivery after lease recovery: a retry that would start
+  past the deadline is not delivered.
+- A **running** task is unaffected. The deadline bounds the wait for a worker,
+  not the work; bounding the work is `max_run_ms`.
+- An explicit `retry` clears `expires_at_ms`. The deadline belonged to the
+  submit, and a task retried by hand is meant to run. An SDK from before the
+  column does not clear it — its `retry` never names the column — so a task
+  with a deadline retried by such an SDK is expired again by the next worker
+  that knows it.
+- A keyed `submit` that finds its key on a queued task with a deadline runs
+  `expire_one` on that task before its strategy reads it. An overdue task no
+  worker has swept yet is therefore `failed`/`expired` by the time the strategy
+  decides: `reuse` and `reuse-succeeded` insert a new task instead of handing
+  back one that can only fail, and `replace` finds nothing left to cancel.
+  `reject` raises either way and settles nothing. `expire_one` is
+  `expire_queued` for a single id, and unlike it waits for a row another
+  transaction holds: a task a worker's sweep is failing at that moment must
+  not read back as queued. It settles no other overdue task.
+- Until it is swept an overdue task is still a `queued` row, and counts toward
+  `queue_depth` like any other.
+
+The sweep is driven by workers, at the cadence of lease recovery. With no
+worker polling, an overdue task stays `queued` in the table — still never
+claimable — until one does; a waiter that needs an answer by a certain time
+bounds its own wait as before.
+
+An SDK older than migration `0012` does not name the column and is otherwise
+unaffected, but its claim statements carry no deadline filter, so it **will run
+an overdue task**. Deadlines are reliable once every worker on the installation
+has been upgraded.
+
+**`cancel` with `if_queued`** cancels only a task no worker has. The statement
+matches `queued` rows alone, so a running task is left untouched — no cancel
+request is recorded — and the answer is the same "no row" a terminal or unknown
+task gives. A row back therefore means exactly one thing: the task is `canceled`
+and no handler was running it — it was waiting for a worker, for its first
+attempt or for a retry. `cancel_by_key` takes the same flag.
+
+**`call` with cancel-on-timeout** is SDK orchestration, not a statement: when the
+wait times out, the SDK issues an ordinary `cancel` (queued → `canceled`, running
+→ cancel requested) and then raises the timeout it would have raised anyway,
+carrying the task as that cancel left it — or as it ended, when it settled
+between the timeout and the cancel: the timeout is still what the caller gets,
+with a `succeeded` task's result on the snapshot.
+
 ## Key conflict (`cairnq_task_keys`)
 
 `key` is a business-stable pointer to the *current* task; `task_id` is one
@@ -356,7 +425,8 @@ Delayed tasks (`run_at_ms` in the future) count — they are queued work that wi
 run, and excluding them would let an unbounded pile of them through a gate.
 
 `claim` first runs a read-only `claimable_probe`; only if it reports work does it
-open the claim transaction (recover expired leases + claim). Both dialects ship
+open the claim transaction (`expire_queued` for queued tasks past their start
+deadline + recover expired leases + claim). Both dialects ship
 one, for different reasons. On SQLite it keeps idle workers off the single write
 lock — the reason the probe exists at all. On Postgres readers don't block
 writers and `FOR UPDATE SKIP LOCKED` makes concurrent claims non-contending, so
@@ -795,7 +865,7 @@ contract that an existing SDK could get wrong.
 
 Ordinals are **one sequence shared by both dialects**, so a dialect may have no
 file at an ordinal — `0003` is the Postgres-only LISTEN/NOTIFY trigger, and SQLite
-goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011. A migration that closes an ordinal sets
+goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012. A migration that closes an ordinal sets
 `schema_version` to it in *every* dialect it ships in, so the two never report
 different numbers for the same schema. (`0003` predates this rule and sets nothing, which is why both dialects
 read 2 until 0004 takes them to 4.)

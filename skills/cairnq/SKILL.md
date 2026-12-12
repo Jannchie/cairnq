@@ -158,7 +158,19 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
 
 - **`submit`:** `key`, `queue` (`"default"`), `conflict` (`reuse` |
   `reuse-succeeded` | `reject` | `replace`), `maxAttempts` (3), `priority`,
-  `metadata`, `delayMs`.
+  `metadata`, `delayMs`, `expiresInMs` (a start deadline, counted from submit: a
+  task no worker started in time is never run and ends `failed` with
+  `code: "expired"`; a task already running is not interrupted, but one that
+  goes back to the queue past the deadline — a retry, a recovered lease — is
+  not started again).
+- **`cancel(id, {ifQueued: true})`** cancels only a task no worker has, in one
+  statement: a task back means it is `canceled` and no handler was running it; `null` means it
+  is running (left untouched), terminal or unknown. Use it instead of reading
+  the status and then cancelling.
+- **`call(..., {cancelOnTimeout: true})`** cancels the task when the wait times
+  out; `TaskTimeout` is still thrown and its `.task` is the task after the
+  cancel (`canceled`, or `running` with a cancel requested; a task that
+  settled just before the cancel is carried as it ended).
 - **`list`:** `status`, `queue`, `name`, `rootId`, `correlationId`, `limit` (100),
   `offset`.
 - **`retry(id, {resetAttempt: true})`** restarts from attempt 0 rather than
@@ -239,7 +251,10 @@ operational.
 
 `call` returns the result on success, otherwise raises/throws `TaskFailed` (read
 `.code` / `.message` / `.retryable` / `.details`; raw envelope on `.error`),
-`TaskCanceled`, or `TaskTimeout` — on which **the task keeps running**.
+`TaskCanceled`, or `TaskTimeout` — on which **the task keeps running** unless the
+call passed `cancelOnTimeout` / `cancel_on_timeout`. A result nobody will read
+after N ms should also carry `expiresInMs` / `expires_in_ms`, so a backlog does
+not spend workers on it.
 
 A timeout is a wait that ended, not work that was lost. Resume it with
 `wait(err.taskId)`, or `waitByKey(key)` from a process that never held the id —

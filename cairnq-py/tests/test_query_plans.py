@@ -176,3 +176,14 @@ def test_deleting_a_task_finds_its_keys_by_index(planned):
     )
     assert "cairnq_task_keys_task_idx" in got, got
     assert "SCAN cairnq_task_keys" not in got, f"the cascade reads every key: {got}"
+
+
+def test_expiring_queued_tasks_reads_only_rows_with_a_deadline(planned):
+    """expire_queued runs in every claim transaction, deadlines in use or not. It
+    has to cost nothing when no task carries one — which is every installation
+    until someone passes `expires_in_ms` — so it must read migration 0012's
+    partial index, which holds only queued rows that have a deadline, and never
+    walk the queued backlog looking for them."""
+    got = plan(planned, "expire_queued", {"now_ms": 10**12, "expired_error": "{}"})
+    assert "cairnq_tasks_expiry_idx" in got, got
+    assert "SCAN cairnq_tasks" not in got, f"expire_queued scans the table: {got}"

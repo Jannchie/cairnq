@@ -19,6 +19,7 @@ _JSON_COLUMNS = ("payload", "result", "error", "metadata")
 _MS_COLUMNS = (
     "lease_until_ms",
     "run_at_ms",
+    "expires_at_ms",
     "cancel_requested_at_ms",
     "created_at_ms",
     "updated_at_ms",
@@ -93,6 +94,10 @@ class Task:
     worker_id: str | None = None
     lease_until_ms: int | None = None
     run_at_ms: int = 0
+    #: The deadline for being started (`expires_in_ms` at submit), or None. A
+    #: queued task past it is never claimed and ends `failed` with code
+    #: `expired`; a running one is unaffected.
+    expires_at_ms: int | None = None
     cancel_requested_at_ms: int | None = None
     parent_id: str | None = None
     root_id: str | None = None

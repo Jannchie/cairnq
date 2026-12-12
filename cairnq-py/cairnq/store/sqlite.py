@@ -467,6 +467,10 @@ class SQLiteStore(TaskStore):
                 bound[name] = now + params["lease_ms"]
             elif name == "run_at_ms":
                 bound[name] = now + params["delay_ms"]
+            elif name == "expires_at_ms":
+                # None stays None: a task with no deadline has no column value.
+                expires_in = params["expires_in_ms"]
+                bound[name] = None if expires_in is None else now + expires_in
             elif name == "before_ms":
                 bound[name] = now - params["older_than_ms"]
             elif name in ("queues", "ids"):
@@ -478,7 +482,7 @@ class SQLiteStore(TaskStore):
                 # `:names is null` / `:attempts is null` arm means "no filter".
                 value = params[name]
                 bound[name] = None if value is None else json.dumps(list(value))
-            elif name in ("retryable", "reset_attempt"):
+            elif name in ("retryable", "reset_attempt", "if_queued"):
                 bound[name] = 1 if params[name] else 0
             else:
                 bound[name] = params[name]

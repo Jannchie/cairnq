@@ -1,0 +1,12 @@
+{
+  "name": "expiry_cleared_by_retry",
+  "description": "An explicit retry of an expired task clears the deadline, so the task is claimable instead of expiring again",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {}, "expires_in_ms": 60 }, "save": "t" },
+    { "op": "sleep", "args": { "ms": 200 } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c", "expect": { "length": 0 } },
+    { "op": "retry", "args": { "id": "$t.id" }, "save": "r", "expect": { "equals": { "status": "queued" }, "isNull": ["expires_at_ms", "error"] } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c2", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$c2.0.id", "equalsRef": "$t.id" }
+  ]
+}

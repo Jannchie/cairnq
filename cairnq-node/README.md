@@ -45,6 +45,22 @@ try {
 }
 ```
 
+Work that is only worth doing if it starts soon:
+
+```ts
+// Nobody reads this answer after 2s: never start it late (it ends `failed`,
+// code `expired`), and cancel it if the wait gives up first.
+await tasks.call("embed.query", { text }, {
+  timeoutMs: 2_000,
+  expiresInMs: 2_000,
+  cancelOnTimeout: true,
+});
+
+// Cancel only if no worker has it — one statement, no read-then-cancel race.
+// null: it is running (left untouched), already finished, or unknown.
+const dropped = await tasks.cancel(task.id, { ifQueued: true });
+```
+
 Inspect a task by id/key:
 
 ```ts
