@@ -339,8 +339,9 @@ with a `succeeded` task's result on the snapshot.
 `key` is a business-stable pointer to the *current* task; `task_id` is one
 execution. On `submit` with a `key`, inside one transaction:
 
-- `reuse` — the recorded task is still `queued`/`running` → return it. Terminal →
-  insert a new task and repoint the key.
+- `reuse` — the recorded task is still `queued`/`running` → return it (unless
+  its cancellation has been requested, below). Terminal → insert a new task and
+  repoint the key.
 - `reuse-succeeded` — as `reuse`, and a `succeeded` task is returned too (result
   and all). `failed`/`canceled` → insert a new task and repoint the key.
 - `reject` — key exists → raise `AlreadyExists`, whatever the task's state.
@@ -382,6 +383,22 @@ statement snapshots). Pinned by `key_reuse_after_purge`.
 > caller means to.
 >
 > Pinned by `key_reuse_terminal`, `key_reuse_succeeded` and `key_reuse_failed`.
+
+> **A cancel-requested task counts as finished.** A `running` task with
+> `cancel_requested_at_ms` set has one possible ending under a worker — it
+> settles through `complete`, where cancel wins over every outcome — so `reuse`
+> and `reuse-succeeded` treat it as they treat a `canceled` one: insert a new
+> task and repoint the key. Handing it back would give the caller a task that is
+> already lost, and every submit under that key would keep receiving it until
+> the handler noticed. `reject` still raises: the key exists.
+>
+> Two consequences. The doomed task's handler runs until it notices, so for
+> that span **two handlers of one key can be running**: a key deduplicates
+> submits, it is not a lock on the work. And the doomed task keeps the
+> `cancel_requested_at_ms` of its first request — `cancel` on a running task
+> that was already asked does not move it.
+>
+> Pinned by `key_reuse_cancel_requested`.
 
 ## Operations
 
@@ -510,7 +527,10 @@ than by these paragraphs (`test_query_plans.py`).
 `get_status` / `get_status_by_key` are the **status-only probes** behind the wait
 loop: `id` and `status` alone, because a waiting caller asks nothing but "is it
 finished yet" and re-reading the whole row would drag the payload back — and
-re-parse it — on every poll beat for the life of the wait.
+re-parse it — on every poll beat for the life of the wait. (`get_status_by_key`
+also returns `cancel_requested_at_ms`, for the depth gate of a keyed submit: a
+running task with a cancel request is not reused, so that submit inserts and
+has to wait like any other insert.)
 
 `wait` and `call` are **SDK-orchestrated polling** over those probes: the interval
 starts at 100ms and grows 1.5× to a 500ms ceiling (the caller may move both ends;
