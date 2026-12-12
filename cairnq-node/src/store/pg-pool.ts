@@ -75,7 +75,17 @@ const PLAIN_IDENT = /^[A-Za-z_][A-Za-z0-9_$]*$/;
  */
 export async function createPoolExecutor(
   dsn: string,
-  opts: { max?: number; schema?: string } = {},
+  opts: {
+    max?: number;
+    schema?: string;
+    /**
+     * Called when an idle pooled connection fails — the server restarted, a
+     * failover moved the primary, a proxy dropped the socket. The pool has
+     * already discarded that connection and will open another when it needs
+     * one, so there is nothing to recover; this is for the log. Must not throw.
+     */
+    onError?: (err: unknown) => void;
+  } = {},
 ): Promise<PgExecutor> {
   const pg = await loadPg();
   const schema = opts.schema;
@@ -86,6 +96,18 @@ export async function createPoolExecutor(
     );
   }
   const pool = new pg.Pool({ connectionString: dsn, max: opts.max });
+  // Always, whether or not anyone asked to hear about it: `pg.Pool` emits
+  // `error` for a connection that fails while idle, and an `error` event nobody
+  // listens for is thrown — a Postgres restart then takes down every process
+  // holding a pool, for a connection none of them was using. The pool is local
+  // to this function, so no caller could attach the listener themselves.
+  pool.on("error", (err) => {
+    try {
+      opts.onError?.(err);
+    } catch {
+      // A reporting hook must never be what takes the process down instead.
+    }
+  });
   if (schema) {
     // Queued on the connection before it is handed out, so every statement this
     // pool ever runs — migrations included — resolves in the right schema.
@@ -148,6 +170,14 @@ export async function createPoolExecutor(
 
     async tx<T>(fn: (s: PgSession) => Promise<T>): Promise<T> {
       const client = await pool.connect();
+      // The pool's `error` listener covers idle connections only: it is
+      // taken off a client for as long as the client is checked out. One
+      // lost between two statements of this transaction then emits `error`
+      // with nobody listening, which is thrown and takes the process down.
+      // Nothing to do with it here — the statement that follows rejects
+      // with the cause, and that is what the caller sees.
+      const onLost = (): void => {};
+      client.on("error", onLost);
       try {
         await client.query("begin");
         const out = await fn(session(client));
@@ -157,6 +187,7 @@ export async function createPoolExecutor(
         await rollbackQuietly(client);
         throw e;
       } finally {
+        client.removeListener("error", onLost);
         client.release();
       }
     },

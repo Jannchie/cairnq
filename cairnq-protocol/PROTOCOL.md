@@ -433,7 +433,7 @@ settle itself is settled by how the call ended.**
 | handler | leftover tasks |
 | --- | --- |
 | returns | `succeeded` |
-| throws / raises anything | retryable `fail`, each with its own backoff |
+| throws / raises anything — Python's `CancelledError` included, when the handler raised it rather than the worker | retryable `fail`, each with its own backoff |
 | throws / raises `TaskError(retryable=false)` | permanent `fail` |
 
 A returned map of `task_id -> result` fills in results for the leftovers; anything
@@ -599,7 +599,15 @@ the envelope's fields unpacked onto the exception.
 Errors the *worker* survives — a `claim` that threw, a store write that failed
 while finalizing — are not task state and never reach the database. They go to the
 SDK's `on_error` / `onError` hook, which is the only place an operator learns a
-worker is limping: the run loop reports and carries on either way.
+worker is limping: the run loop reports and carries on either way. The hook is
+called with the error and `{phase, task_id?}`; an SDK that can check the hook's
+arity up front should refuse one it could not call (Python does, at
+construction), because a hook that fails on every call reports nothing and
+looks the same as a healthy worker. `phase` is `claim` or `execute` in both
+SDKs. The Node SDK adds `connection`, for a pooled Postgres connection lost
+while idle: its driver raises that as an event with no statement to carry it,
+where the Python driver drops the connection silently and has nothing to
+report.
 
 ## Concurrency, limits & security
 

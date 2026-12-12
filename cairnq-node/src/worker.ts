@@ -74,8 +74,12 @@ interface Draw {
   calls: [Registration | undefined, Task[]][];
 }
 
-/** Where an error the worker recovered from came from. */
-export type ErrorPhase = "claim" | "execute";
+/**
+ * Where an error the worker recovered from came from. `connection` is an idle
+ * Postgres connection that failed between statements (a server restart, a
+ * failover): nothing was lost with it, and the pool replaces it on demand.
+ */
+export type ErrorPhase = "claim" | "execute" | "connection";
 
 /**
  * Backpressure is accepted here too, not only on CairnQ: a handler spawning
@@ -339,7 +343,12 @@ export class Worker {
     opts: WorkerOptions & { queues?: string[]; max?: number; schema?: string } = {},
   ): Worker {
     const { queues = ["default"], max, schema, ...rest } = opts;
-    const worker = new Worker(new PostgresStore(source, { max, schema }), queues, rest);
+    const store = new PostgresStore(source, {
+      max,
+      schema,
+      onError: (err) => worker.report(err, { phase: "connection" }),
+    });
+    const worker: Worker = new Worker(store, queues, rest);
     worker.ownsStore = true;
     return worker;
   }
