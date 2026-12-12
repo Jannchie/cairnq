@@ -82,7 +82,8 @@ const worker = Worker.sqlite("tasks.db", {
   concurrency: 4,          // handler calls at once (a batch call counts as one)
   retryBackoffMs: 1_000,   // window doubles per attempt, capped at retryBackoffMaxMs (30s),
                            // jittered over its upper half; 0 disables
-  onError: (err, info) => log.warn({ err, ...info }), // claims/writes the loop survived
+  onError: (err, info) => log.warn({ err, ...info }), // claims/writes the loop survived,
+                                                      // and idle Postgres connections lost
 });
 
 // Nothing else deletes rows, so give the client a retention cutoff — it sweeps

@@ -11,6 +11,7 @@ import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
+from .._sql import load_statements
 from .pg_executor import ListenUnavailable, PgExecutor, PgSession
 
 # A Postgres identifier that is safe to interpolate — cairnq quotes the schema
@@ -144,8 +145,13 @@ async def create_pool_executor(
         # Created here rather than from the migrations (which name no schema, by
         # design). Without it the first `create table` fails with "no schema has
         # been selected to create in", which says nothing about the cause.
+        #
+        # Behind the cold-start lock, as one script and so one transaction:
+        # `create schema if not exists` loses the same race the migration ledger
+        # does when several processes start together (see lock_migrations.sql).
         try:
-            await pool.execute(f'create schema if not exists "{schema}"')
+            lock = load_statements("postgres")["lock_migrations"]
+            await pool.execute(f'{lock}\ncreate schema if not exists "{schema}"')
         except BaseException:
             await pool.close()  # never leak a pool we made
             raise

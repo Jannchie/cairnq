@@ -1,0 +1,24 @@
+-- Serialize cold starts (Postgres dialect). Taken at the top of the transaction
+-- that creates the migration ledger — and of the one that creates the schema,
+-- where cairnq is asked to — and released when it ends.
+--
+-- `create table if not exists` and `create schema if not exists` are not safe to
+-- race: two sessions can both find the name missing and both insert it into the
+-- catalog, and the loser fails on the catalog's own unique index (23505 on
+-- pg_type_typname_nsp_index, or pg_namespace_nspname_index) instead of being
+-- told the object exists. An API and its workers starting together on an empty
+-- database is exactly that race; eight processes connecting at once lost it in
+-- 13 runs of 40.
+--
+-- The table lock the migrations themselves run under cannot cover this, because
+-- it is a lock on the very table being created. An advisory lock needs nothing
+-- to exist yet. It is transaction-scoped, so it is safe behind a transaction
+-- pooler and cannot outlive a crashed process.
+--
+-- The key is a constant — the bytes of 'cairnq_m' read as a bigint — and every
+-- SDK must use this file rather than a number of its own: two SDKs locking
+-- different keys do not exclude each other. It shares the advisory-lock space
+-- with lock_key.sql's key hashes, where a collision would cost one keyed submit
+-- a wait for one cold start.
+-- params: none
+select pg_advisory_xact_lock(7161120822695911277);

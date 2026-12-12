@@ -18,6 +18,7 @@ export type { ErrorEnvelope, Task, TaskRef, TaskStatus, TerminalStatus } from ".
 export {
   CairnQError,
   AlreadyExists,
+  AlreadySettled,
   QueueFull,
   TaskTimeout,
   TaskFailed,
