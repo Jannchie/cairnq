@@ -246,7 +246,7 @@ export class CairnQ {
     const created = await this.submit(taskName(task), payload, submit);
     const final = await this.wait(created.id, { timeoutMs, pollMs, maxPollMs });
     if (isSucceeded(final)) return final.result;
-    if (isFailed(final)) throw new TaskFailed(final.error);
+    if (isFailed(final)) throw new TaskFailed(final.error, final.id);
     throw new TaskCanceled(final.id);
   }
 }
