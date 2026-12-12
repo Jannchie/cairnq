@@ -544,6 +544,18 @@ resolve after the timeout at the latest; the default implementation is a plain
 sleep — polling *is* the wake mechanism. A custom store may override them, but
 nothing may ever *require* a wake to arrive.
 
+A wait loop alternates a status read with a wake, and `cairnq_done` is sent
+once: a task that finishes while the loop is reading has notified nobody by the
+time the loop starts waiting. So `wait` subscribes before it reads —
+`task_done_watch(task_id)` opens a watch whose `wait(timeout)` returns at once
+when the notification arrived since the previous wait returned — and a
+completion that lands mid-read costs one extra read instead of one poll
+interval. A wait that follows a key learns the id from a read, so the read that
+resolves the key (or finds it repointed) is repeated once with the watch open —
+on every store, SQLite included, where it is one extra status read per wait.
+A watch opened before the LISTEN subscription is up is marked when it comes up,
+so its next wait returns at once: what finished in between notified nobody.
+
 Retries carry **exponential backoff with equal jitter**: the window is
 `min(cap, base * 2^(attempt-1))` and a failed attempt is requeued uniformly in
 its upper half, `now + [w/2, w)` (SDK defaults: 1s base, 30s cap, 0 disables).

@@ -206,6 +206,23 @@ def statement_params(sql: str) -> tuple[str, ...]:
 ClaimDraw = Callable[[list[str] | None, int], Awaitable[list[Task]]]
 
 
+class DoneWatch:
+    """A subscription to one task going terminal — see
+    `TaskStore.task_done_watch`. This one is for a store with no push channel:
+    nothing can be missed between waits, so `wait` is the store's plain sleep."""
+
+    def __init__(self, store: TaskStore, task_id: str) -> None:
+        self._store = store
+        self._task_id = task_id
+
+    async def wait(self, timeout_ms: int) -> None:
+        """Returns when the task may have gone terminal, or after `timeout_ms`."""
+        await self._store.task_done_wake(self._task_id, timeout_ms)
+
+    def close(self) -> None:
+        """Stop watching. Required: a watch may hold a registration until closed."""
+
+
 class TaskStore(ABC):
     #: Set by use_backpressure; None means submit is ungated.
     _gate: QueueDepthGate | None = None
@@ -325,6 +342,15 @@ class TaskStore(ABC):
     async def task_done_wake(self, task_id: str, timeout_ms: int) -> None:
         """Returns when `task_id` may have gone terminal (wait/call)."""
         await asyncio.sleep(timeout_ms / 1000)
+
+    def task_done_watch(self, task_id: str) -> DoneWatch:
+        """Start watching `task_id` for its terminal transition, ahead of the
+        first status read. The watch's `wait` is `task_done_wake` that also
+        returns at once when the transition was pushed since the previous `wait`
+        returned — which is when the caller was busy probing, the one moment a
+        wake-only API cannot cover. With no push channel there is nothing to
+        miss, and this is the plain sleep."""
+        return DoneWatch(self, task_id)
 
     # --------------------------------------------------------------- internals
     async def _owned_write(self, name: str, task_id: str, params: dict[str, Any]) -> Task:

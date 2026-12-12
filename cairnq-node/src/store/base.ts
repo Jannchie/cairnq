@@ -164,6 +164,14 @@ function reusable(conflict: Conflict, status: TaskStatus): boolean {
   return conflict === "reuse-succeeded" && status === "succeeded";
 }
 
+/** A subscription to one task going terminal — see `TaskStore.taskDoneWatch`. */
+export interface DoneWatch {
+  /** Resolves when the task may have gone terminal, or after `timeoutMs`. */
+  wait(timeoutMs: number): Promise<void>;
+  /** Stop watching. Required: a watch holds a registration until closed. */
+  close(): void;
+}
+
 /** The queue a submit lands on when it names none. Owned here, where the
  * default is applied, so nothing above has to re-derive it. */
 export const DEFAULT_QUEUE = "default";
@@ -414,6 +422,17 @@ export abstract class TaskStore {
    * pollWait awaits it directly, so it is what keeps the process alive. */
   taskDoneWake(_taskId: string, timeoutMs: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, timeoutMs));
+  }
+
+  /**
+   * Start watching `taskId` for its terminal transition, ahead of the first
+   * status read. `wait` is `taskDoneWake` that also returns at once when the
+   * transition was pushed since the previous `wait` returned — which is when the
+   * caller was busy probing, the one moment a wake-only API cannot cover. With
+   * no push channel there is nothing to miss, and this is the plain sleep.
+   */
+  taskDoneWatch(taskId: string): DoneWatch {
+    return { wait: (timeoutMs) => this.taskDoneWake(taskId, timeoutMs), close: () => {} };
   }
 
   // --------------------------------------------------------------- internals
