@@ -343,7 +343,10 @@ against a newly migrated database keeps working — occasionally slower, never
 wrong. That is what makes a rolling upgrade possible: bring the API process and
 the workers across in whatever order suits you. (Downgrading is the same
 mechanism: migrations are not reversible, and an older SDK simply runs against
-the newer schema.)
+the newer schema.) The one exception is the very first start on an empty
+Postgres database: an SDK from before the cold-start lock does not take it, so
+a fleet that mixes it with newer ones can still fail in `connect()` when they
+all start at once. Let one process connect first, and the rest follow safely.
 
 **A migration that rebuilds an index holds the write lock while it builds.** That
 is the one window an upgrade can be felt in, and it grows with the table — which

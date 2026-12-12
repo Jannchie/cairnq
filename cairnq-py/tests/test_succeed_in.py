@@ -142,7 +142,10 @@ async def test_does_not_install_a_listener_for_a_store_closed_while_connecting()
         # Stands in for the migration round-trips: connect is mid-flight here.
         await gate.wait()
 
-    executor.execute = slow_execute
+    # On the session: the first migration round-trip — the ledger, behind the
+    # cold-start lock — runs inside a transaction, and the fake hands every
+    # transaction this one session.
+    executor.session.execute = slow_execute
     store = PostgresStore(executor)
 
     connecting = asyncio.create_task(store.connect())

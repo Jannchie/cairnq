@@ -1,5 +1,6 @@
 import type * as PG from "pg";
 
+import { loadStatements } from "../sql.js";
 import { ListenUnavailable, type PgExecutor, type PgSession, type Row } from "./pg-executor.js";
 
 // `pg` is an optional dependency: the SDK is SQLite-first, so it's loaded lazily
@@ -127,8 +128,13 @@ export async function createPoolExecutor(
     // fails with "no schema has been selected to create in", which says nothing
     // about the cause. This is the one thing that makes building the executor
     // connect; without `schema` it stays lazy.
+    //
+    // Behind the cold-start lock, as one script and so one transaction:
+    // `create schema if not exists` loses the same race the migration ledger
+    // does when several processes start together (see lock_migrations.sql).
     try {
-      await pool.query(`create schema if not exists "${schema}"`);
+      const lock = loadStatements("postgres").lock_migrations;
+      await pool.query(`${lock}\ncreate schema if not exists "${schema}"`);
     } catch (e) {
       await pool.end();
       throw e;
