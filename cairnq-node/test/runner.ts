@@ -192,7 +192,7 @@ export class Runner {
           delayMs: a.delay_ms,
         });
       case "release":
-        return s.release({ taskId: a.id, workerId: a.worker_id });
+        return s.release({ taskId: a.id, workerId: a.worker_id, attempt: a.attempt });
       case "purge":
         return c.purge({
           olderThanMs: a.older_than_ms,

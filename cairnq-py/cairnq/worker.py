@@ -1134,7 +1134,9 @@ class Worker:
         release that could not be written leaves the task to lease recovery,
         which is what every task got before there was one."""
         try:
-            await self._store.release(task_id=ctx.task_id, worker_id=self._worker_id)
+            await self._store.release(
+                task_id=ctx.task_id, worker_id=self._worker_id, attempt=ctx.attempt
+            )
         except LostLease:
             pass
         finally:

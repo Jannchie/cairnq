@@ -1040,7 +1040,11 @@ export class Worker {
    */
   private async safeRelease(ctx: TaskContext): Promise<void> {
     try {
-      await this.store.release({ taskId: ctx.taskId, workerId: this.ownId });
+      await this.store.release({
+        taskId: ctx.taskId,
+        workerId: this.ownId,
+        attempt: ctx.attempt,
+      });
     } catch (err) {
       if (!(err instanceof LostLease)) throw err;
     } finally {

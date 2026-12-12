@@ -21,7 +21,12 @@
 -- `error` is left alone: it still describes the last attempt that actually ended.
 -- progress/message describe the attempt being abandoned, so the requeue clears
 -- them, as every other requeue does.
--- params: id, worker_id, now_ms
+-- Ownership is (running, worker_id, attempt), as in fail.sql — not the lease's
+-- clock. A lease that ran out with nobody having recovered it is still this
+-- attempt's, and a stopping worker whose heartbeat failed is exactly the one
+-- that needs to give the task back rather than leave it to recovery. A caller
+-- that passes no :attempt is checked for (running, worker_id) alone.
+-- params: id, worker_id, now_ms, attempt (optional)
 update cairnq_tasks
 set
     status = case when cancel_requested_at_ms is not null then 'canceled' else 'queued' end,
@@ -35,5 +40,5 @@ set
 where id = :id
   and status = 'running'
   and worker_id = :worker_id
-  and lease_until_ms > :now_ms
+  and (:attempt is null or attempt = :attempt)
 returning *;

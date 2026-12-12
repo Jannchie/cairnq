@@ -178,7 +178,7 @@ A worker **leases** a task rather than popping it:
   other's tasks, which is exactly the cross-language deployment this protocol
   exists for.
 - `heartbeat` extends `lease_until_ms`. All worker writes
-  (`heartbeat/progress/succeed/complete/fail`) are **ownership-checked**:
+  (`heartbeat/progress/succeed/complete/fail/release`) are **ownership-checked**:
   `status='running' AND worker_id=:worker_id AND attempt=:attempt`.
   Zero rows updated ⇒ this attempt no longer holds the task (it was recovered,
   and possibly claimed again) ⇒ the SDK raises `LostLease`.
@@ -251,6 +251,11 @@ A worker **leases** a task rather than popping it:
   ceiling below — flagged lease-lost, its outcome discarded — and each task it
   had not settled itself is released. A task claimed by a poll that returns
   after the grace has ended is released without its handler being started.
+  The grace bounds when the tasks go back, not always when `run` returns: the
+  Python SDK cancels an abandoned async handler and waits for it to unwind, so
+  one that suppresses the cancellation holds `run` back until it ends (for up
+  to `max_run_ms` more where that is set). The TypeScript SDK has no handler
+  to cancel and returns at the grace.
   Without a grace period a stop waits for
   its handlers without limit, as before. A release that cannot be written
   falls back to what there was before it existed: the lease expires and
