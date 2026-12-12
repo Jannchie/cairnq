@@ -164,15 +164,24 @@ class RetentionSweeper:
         if task is None and not self._sweeps:
             return
         self._stop.set()
-        if task is not None:
-            await task
-        await self._idle.wait()
-        # Cleared now that the loop is provably gone. `_stop` is how a sweep in
-        # flight cuts itself short, so leaving it set silently truncated a later
-        # on-demand sweep() — a supported call — to its first batch, and made a
-        # start() after a stop() exit its loop on the first check. Mirrors
-        # RetentionSweeper.stop in the TypeScript SDK.
-        self._stop.clear()
+        # Shielded: a caller that gives up on this wait (a close() under
+        # wait_for) must not take the bookkeeping down with it. `_stop` would
+        # stay set, and from then on every sweep() would return 0 and every
+        # restarted loop would end on its first check.
+        await asyncio.shield(asyncio.ensure_future(self._settle(task)))
+
+    async def _settle(self, task: asyncio.Task | None) -> None:
+        try:
+            if task is not None:
+                await task
+            await self._idle.wait()
+        finally:
+            # Cleared now that the loop is provably gone. `_stop` is how a sweep
+            # in flight cuts itself short, so leaving it set silently truncated
+            # a later on-demand sweep() — a supported call — and made a start()
+            # after a stop() exit its loop on the first check. Mirrors
+            # RetentionSweeper.stop in the TypeScript SDK.
+            self._stop.clear()
 
     async def _run(self) -> None:
         # Sleep first: a process that restarts often would otherwise purge on

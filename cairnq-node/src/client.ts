@@ -147,6 +147,11 @@ export class CairnQ {
    * maintenance command, or at the end of a process too short-lived for the
    * schedule to reach. Throws without `retention`: there are no rules to apply,
    * and `purge` is the call for a one-off cutoff.
+   *
+   * `close()` ends a sweep in flight after its current statement, and that
+   * sweep resolves with what it had deleted. One called while the handle is
+   * closing deletes nothing: it resolves with 0, or rejects as any call on a
+   * closing store does.
    */
   async sweep(): Promise<number> {
     if (!this.sweeper) throw new Error("sweep() applies the `retention` rules, and none are set");

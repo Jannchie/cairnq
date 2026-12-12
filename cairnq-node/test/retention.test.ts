@@ -381,7 +381,9 @@ describe("retention drains", () => {
   it("stops under a caller that sweeps until nothing is left", async () => {
     // `while ((await sweep()) > 0)` over a backlog that never runs dry. Each
     // sweep cut short by the stop reports what it deleted, the caller asks
-    // again, and a stop that waited for whatever was in flight never ended.
+    // again, and a stop that waited for whatever was in flight never ended
+    // while the caller went on. The caller is what shows it: it gave up only
+    // at its own cap of rounds.
     const store = {
       purge: async (input: { limit: number }) => Array.from({ length: input.limit }, (_, i) => `t${i}`),
     } as unknown as TaskStore;
@@ -395,10 +397,10 @@ describe("retention drains", () => {
     let stopped = false;
     const stop = sweeper.stop().then(() => (stopped = true));
     await new Promise((r) => setTimeout(r, 200));
-    expect(stopped, "stop() is still waiting on the caller's sweeps").toBe(true);
+    expect(stopped).toBe(true);
     await stop;
     await caller;
-    expect(rounds).toBeLessThan(10_000);
+    expect(rounds, "the caller's sweeps went on purging through the stop").toBeLessThan(10_000);
   });
 
   it("ends a drain that is stopped between two batches without another purge", async () => {

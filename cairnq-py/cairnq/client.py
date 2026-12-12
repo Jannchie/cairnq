@@ -117,7 +117,12 @@ class CairnQ:
         many rows went — the scheduled sweep on demand: after a backfill, from a
         maintenance command, or at the end of a process too short-lived for the
         schedule to reach. Raises without `retention`: there are no rules to
-        apply, and `purge` is the call for a one-off cutoff."""
+        apply, and `purge` is the call for a one-off cutoff.
+
+        `close()` ends a sweep in flight after its current statement, and that
+        sweep returns what it had deleted. One called while the handle is
+        closing deletes nothing: it returns 0, or raises `StoreClosed` once the
+        store itself is closing."""
         if self._sweeper is None:
             raise RuntimeError("sweep() applies the `retention` rules, and none are set")
         return await self._sweeper.sweep()

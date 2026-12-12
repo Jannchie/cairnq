@@ -284,7 +284,9 @@ and a JSON protocol.
   per interval (an hour by default), so a process that lives only minutes still
   sweeps. `await tasks.sweep()` applies the same rules on demand — after a
   backfill, or as the last step of a short-lived job. Closing the handle waits
-  for a sweep in flight and ends it after its current statement.
+  for a sweep in flight and ends it after its current statement; that sweep
+  returns what it had deleted. One called while the handle is closing deletes
+  nothing: it returns 0, or fails as any call on a closing store does.
 
 - **Operational visibility**: an `on_error` / `onError` hook on the worker
   reports what the run loop survived (a failed claim, a store write that blew up

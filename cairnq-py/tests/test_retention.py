@@ -395,6 +395,44 @@ async def test_a_sweep_called_while_the_sweeper_is_stopping_purges_nothing():
     assert calls == 1
 
 
+async def test_a_stop_that_was_cancelled_does_not_leave_the_sweeper_stopped_for_good():
+    """`asyncio.wait_for(client.close(), ...)` timing out cancels stop() while
+    it waits. The stop mark stayed set from then on: every later sweep()
+    returned 0 without a purge, and a restarted loop ended on its first
+    check — retention off, with nothing to say so."""
+    gate = asyncio.Event()
+    calls = 0
+
+    class Slow:
+        async def purge(self, **_kwargs):
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return []
+
+    sweeper = RetentionSweeper(
+        Slow(),  # type: ignore[arg-type]
+        Retention(older_than_ms=0, interval_ms=3_600_000, first_sweep_delay_ms=0),
+    )
+    first = asyncio.create_task(sweeper.sweep())
+    await asyncio.sleep(0.01)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(sweeper.stop(), 0.05)
+
+    gate.set()
+    assert await asyncio.wait_for(first, 1) == 0
+    await asyncio.sleep(0.01)  # the stop's own bookkeeping, now nobody awaits it
+    assert calls == 1
+
+    # On demand, and on the schedule again.
+    assert await asyncio.wait_for(sweeper.sweep(), 1) == 0
+    assert calls == 2
+    sweeper.start()
+    await asyncio.sleep(0.05)
+    assert calls == 3
+    await asyncio.wait_for(sweeper.stop(), 1)
+
+
 async def test_a_stopped_sweeper_still_drains_on_demand():
     """sweep() is documented as a direct call — "after a backfill, or from a
     maintenance command" — and stop() used to leave it crippled.
