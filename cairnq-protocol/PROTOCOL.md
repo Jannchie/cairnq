@@ -820,7 +820,8 @@ retryable fail / retry / lease recovery — and **`cairnq_done`** (payload: task
 id) when a task reaches a terminal status. The trigger lives in the database, so
 every writer wakes listeners, whichever SDK or version wrote the row.
 
-Both channel names are **database-scoped**, not schema-scoped — that is how
+The channel names — these two, and `cairnq_probe` below — are
+**database-scoped**, not schema-scoped — that is how
 Postgres NOTIFY works, and no `search_path` changes it. So two cairnq
 installations in different schemas of ONE database hear each other: a queue name
 they happen to share (`default`, most likely) wakes the other's workers. Nothing
@@ -869,7 +870,9 @@ most such a wait can be late by, for a tenth of the reads. A listener is proven
 once, when it connects, and nothing sent on it afterwards: one that dies
 without the driver noticing (an idle connection dropped by a NAT or a load
 balancer) leaves every wait in that process on the 5s guard until the
-connection is seen to fail. That includes a
+connection is seen to fail — and a connection that only listens sends
+nothing, so with no TCP keepalive on it that can be the rest of the process's
+life. Waits stay correct, each up to 5s late. That includes a
 handler's `ctx.wait`, which takes no `max_poll_ms` / `maxPollMs` to name another
 ceiling with; the client's `wait` and `call` do. The watch reports
 whether it is covered (`live`), and the longer nap is taken only on that word:

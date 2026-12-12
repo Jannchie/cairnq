@@ -330,7 +330,7 @@ class CairnQ:
         *,
         timeout_ms: int = ...,
         poll_ms: int = ...,
-        max_poll_ms: int = ...,
+        max_poll_ms: int | None = ...,
         **submit_kwargs: Any,
     ) -> _R: ...
 
@@ -342,7 +342,7 @@ class CairnQ:
         *,
         timeout_ms: int = ...,
         poll_ms: int = ...,
-        max_poll_ms: int = ...,
+        max_poll_ms: int | None = ...,
         **submit_kwargs: Any,
     ) -> Any: ...
 
