@@ -1,0 +1,22 @@
+{
+  "name": "heartbeat_batch_fences_per_row",
+  "description": "heartbeat_batch checks each row against the attempt named for it, not against one attempt for the whole call: with two tasks held by the same worker on different attempts, a batch renews exactly the rows whose attempt matches and leaves the others out of its answer. A batch that names no attempts is checked for (running, worker_id) alone.",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 1 } }, "save": "a" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 100 }, "expect": { "length": 1 } },
+    { "op": "sleep", "args": { "ms": 250 } },
+    { "op": "submit", "args": { "name": "job", "payload": { "n": 2 } }, "save": "b" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000, "limit": 10 }, "expect": { "length": 2 } },
+    { "op": "get", "args": { "id": "$a.id" }, "expect": { "equals": { "status": "running", "worker_id": "w1", "attempt": 2 } } },
+    { "op": "get", "args": { "id": "$b.id" }, "expect": { "equals": { "status": "running", "worker_id": "w1", "attempt": 1 } } },
+
+    { "op": "heartbeat_batch", "args": { "ids": ["$a.id", "$b.id"], "attempts": [1, 1], "worker_id": "w1", "lease_ms": 5000 }, "save": "h1", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$h1.0.id", "equalsRef": "$b.id" },
+
+    { "op": "heartbeat_batch", "args": { "ids": ["$a.id", "$b.id"], "attempts": [2, 2], "worker_id": "w1", "lease_ms": 5000 }, "save": "h2", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$h2.0.id", "equalsRef": "$a.id" },
+
+    { "op": "heartbeat_batch", "args": { "ids": ["$a.id", "$b.id"], "attempts": [2, 1], "worker_id": "w1", "lease_ms": 5000 }, "expect": { "length": 2 } },
+    { "op": "heartbeat_batch", "args": { "ids": ["$a.id", "$b.id"], "worker_id": "w1", "lease_ms": 5000 }, "expect": { "length": 2 } }
+  ]
+}

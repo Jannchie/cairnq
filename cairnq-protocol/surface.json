@@ -104,6 +104,7 @@
   "modules": {
     "shared": [
       "AlreadyExists",
+      "AlreadySettled",
       "CairnQ",
       "CairnQError",
       "Conflict",

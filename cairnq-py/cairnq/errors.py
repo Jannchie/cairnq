@@ -156,12 +156,29 @@ class TaskCanceled(CairnQError):
 
 
 class LostLease(CairnQError):
-    """A worker write affected 0 rows: the lease expired and was reclaimed.
-    The worker must stop touching this task."""
+    """A worker write affected 0 rows: the attempt that made it no longer holds
+    the task — its lease expired and the task was recovered, and possibly claimed
+    again. The worker must stop touching this task."""
 
     def __init__(self, task_id: str):
         self.task_id = task_id
         super().__init__(f"lost lease on task {task_id}")
+
+
+class AlreadySettled(CairnQError):
+    """A write through a TaskContext whose task this handler has already settled
+    — `progress()` or `heartbeat()` after `succeed()` / `fail()`.
+
+    Not a LostLease, which it used to be reported as: nobody took the task, the
+    handler finished it. The difference matters to a batch, where a lost lease
+    concerns one task and says nothing about its neighbours. Settling twice is
+    still a no-op and raises nothing."""
+
+    def __init__(self, task_id: str):
+        self.task_id = task_id
+        super().__init__(
+            f"task {task_id} is already settled; nothing more can be written to it"
+        )
 
 
 class ProtocolVersionMismatch(CairnQError):

@@ -3,6 +3,7 @@ import { loadMigrations, loadStatements } from "../sql.js";
 import {
   checkProtocolVersion,
   COMMENT,
+  type DoneWatch,
   type Fetch,
   NAMED,
   type Params,
@@ -151,7 +152,13 @@ export class PostgresStore extends TaskStore {
    */
   constructor(
     source: string | PgExecutor,
-    private readonly opts: { max?: number; schema?: string } = {},
+    private readonly opts: {
+      max?: number;
+      schema?: string;
+      /** DSN path only: hears about idle pooled connections that failed — see
+       * createPoolExecutor. An injected executor owns its own pool's errors. */
+      onError?: (err: unknown) => void;
+    } = {},
   ) {
     super();
     this.dsn = typeof source === "string" ? source : null;
@@ -209,7 +216,11 @@ export class PostgresStore extends TaskStore {
     const generation = this.generation;
     const executor =
       this.provided ??
-      (await createPoolExecutor(this.dsn!, { max: this.opts.max, schema: this.opts.schema }));
+      (await createPoolExecutor(this.dsn!, {
+        max: this.opts.max,
+        schema: this.opts.schema,
+        onError: this.opts.onError,
+      }));
     try {
       // Before migrations, which would otherwise create the very installation
       // this is trying to warn about.
@@ -297,10 +308,17 @@ export class PostgresStore extends TaskStore {
   }
 
   private async applyMigrations(executor: PgExecutor): Promise<void> {
-    await executor.exec(
-      "create table if not exists cairnq_migrations " +
-        "(name text primary key, applied_at_ms bigint not null)",
-    );
+    // Under the cold-start lock: `create table if not exists` is not safe to
+    // race, and processes starting together on an empty database do race it —
+    // the loser fails on the catalog's unique index and its connect() throws.
+    // The table lock below cannot cover this; it is a lock on this very table.
+    await executor.tx(async (s) => {
+      await s.exec(this.statements.lock_migrations);
+      await s.exec(
+        "create table if not exists cairnq_migrations " +
+          "(name text primary key, applied_at_ms bigint not null)",
+      );
+    });
     for (const { name, sql } of loadMigrations("postgres")) {
       // Check and apply inside one transaction, with the table lock taken up
       // front: two processes cold-starting together would otherwise both see a
@@ -378,6 +396,42 @@ export class PostgresStore extends TaskStore {
     return this.wakeOn(`done:${taskId}`, timeoutMs);
   }
 
+  /**
+   * `taskDoneWake` only hears a notification that lands while it is waiting,
+   * and a wait loop spends part of every beat not waiting: it is reading the
+   * status. A task that finished during that round trip notified nobody, and
+   * the loop then slept its whole interval on a task that was already done —
+   * up to `maxPollMs`, which callers raise precisely because they trust the
+   * push. The watch is registered before the first read and remembers a
+   * notification that arrives between waits, so the next `wait` returns at once
+   * and the re-read sees the result.
+   */
+  taskDoneWatch(taskId: string): DoneWatch {
+    this.listenerReady(); // start LISTEN now rather than at the first wait
+    const key = `done:${taskId}`;
+    let fired = false;
+    const mark = () => {
+      fired = true;
+    };
+    let set = this.waiters.get(key);
+    if (!set) this.waiters.set(key, (set = new Set()));
+    const peers = set;
+    peers.add(mark);
+    return {
+      wait: async (timeoutMs) => {
+        // Without a live listener nothing was pushed, and a mark left by the
+        // listener going away is not a reason to skip the sleep.
+        if (!fired || !this.listenerReady()) await this.taskDoneWake(taskId, timeoutMs);
+        // Whatever arrived up to here is covered by the read that follows.
+        fired = false;
+      },
+      close: () => {
+        peers.delete(mark);
+        if (peers.size === 0 && this.waiters.get(key) === peers) this.waiters.delete(key);
+      },
+    };
+  }
+
   /** A promise resolving on notification-or-timeout, deregistering either way.
    * The timer is unref'd: while a listener exists its socket keeps the process
    * alive, and dropListener wakes every waiter the moment it goes away. */
@@ -446,6 +500,13 @@ export class PostgresStore extends TaskStore {
       }
       this.listener = stop;
       this.listenerBackoffMs = LISTENER_RETRY_MS;
+      // A task that finished while the subscription was still coming up
+      // notified nobody. A watch opened in that time would otherwise sleep
+      // its first whole interval on a push that has already gone by, so each
+      // is marked: its next wait returns at once and the status is read again.
+      for (const [key, set] of this.waiters) {
+        if (key.startsWith("done:")) for (const w of [...set]) w();
+      }
     } catch {
       // Anything unexpected (e.g. `pg` failed to load): off for good rather
       // than a retry loop that cannot succeed.
