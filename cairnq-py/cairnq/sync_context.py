@@ -175,14 +175,22 @@ class SyncTaskContext:
         self, future: concurrent.futures.Future[Any], coro: Coroutine[Any, Any, Any]
     ) -> None:
         """Raise if the worker's loop accepted the call and then closed without
-        running it. Without this whoever waits would wait for ever — a thread,
-        and the interpreter with it."""
+        finishing it. Without this whoever waits would wait for ever — a
+        thread, and the interpreter with it.
+
+        A call that finished before the loop closed is left alone: it ran, a
+        write it made is in the store, and its outcome is the caller's to read
+        on its next look. A closed loop runs nothing more, so what is not done
+        by now never will be."""
         if not self._loop.is_closed():
             return
-        future.cancel()
+        if future.done():
+            return
+        # Not cancelled: cancelling would try to reach the task through the
+        # closed loop, which only logs an error. Nothing is left to run it.
         with contextlib.suppress(RuntimeError, ValueError):
             coro.close()
-        raise RuntimeError("the worker's event loop closed before this call could run") from None
+        raise RuntimeError("the worker's event loop closed before this call finished") from None
 
     async def _outcome_elsewhere(
         self, future: concurrent.futures.Future[Any], coro: Coroutine[Any, Any, Any]

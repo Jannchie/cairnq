@@ -160,7 +160,10 @@ sleep. `lease_lost` is still the `asyncio.Event`: a thread can read it
 (`ctx.lost_lease`) but not wait on it. A plain function that runs a loop of its
 own (`asyncio.run(work(ctx))`) awaits the methods from that loop as an async
 handler would — every one of them, `canceled()` included: called without
-`await` there, a method hands back an awaitable, which is always truthy.
+`await` there, a method hands back an awaitable, which is always truthy. The
+call is already on its way to the worker by then, so unlike an async handler's
+un-awaited coroutine it does run; what is lost is its result, and an error it
+raises (a lost lease, say) is only logged by asyncio as never retrieved.
 
 ## Multi-host
 

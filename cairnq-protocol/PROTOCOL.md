@@ -220,7 +220,7 @@ A worker **leases** a task rather than popping it:
 - **A lost lease is a signal, not a stop.** Nothing can forcibly interrupt a
   running handler, so the SDK stops *recording* (further writes are rejected, the
   worker discards the outcome) and exposes the loss on the context —
-  `ctx.lostLease` / `ctx.signal` (TS), `ctx.lost_lease` / `ctx.lease_lost`
+  `ctx.lostLease` / `ctx.signal` (TS), `ctx.lost_lease` / `ctx.abort_event`
   (Python). A handler doing real side effects should check it, because the same
   task may now be running again — on another worker, or on this one. Once
   flagged, the SDK also short-circuits further owned writes locally, without

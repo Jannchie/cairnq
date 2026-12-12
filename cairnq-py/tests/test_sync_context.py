@@ -267,6 +267,48 @@ def test_a_call_that_finished_as_its_wait_gave_up_returns_its_result(monkeypatch
     assert late.gave_up
 
 
+@pytest.mark.parametrize("own_loop", [False, True], ids=["thread", "own-loop"])
+def test_a_call_that_finished_as_its_loop_closed_returns_its_result(monkeypatch, own_loop):
+    # The call ran — a succeed() that is in the database — and the worker's
+    # loop closed right behind it, before the waiting side had looked again.
+    # It was told the loop closed before the call could run.
+    import concurrent.futures
+
+    from cairnq import sync_context
+
+    future: concurrent.futures.Future = concurrent.futures.Future()
+
+    class _ClosesBehindTheCall:
+        def is_closed(self):
+            if not future.done():
+                future.set_result("done")
+            return True
+
+    def submit(coro, loop):
+        coro.close()
+        return future
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+    monkeypatch.setattr(sync_context, "_LOOP_CHECK_S", 0.01)
+
+    class _Ctx:
+        def _on_abort(self, hook):
+            pass
+
+        async def heartbeat(self):
+            return "unused"
+
+    sync = SyncTaskContext(_Ctx(), _ClosesBehindTheCall())  # type: ignore[arg-type]
+    if own_loop:
+
+        async def work():
+            return await asyncio.wait_for(sync.heartbeat(), 3)
+
+        assert asyncio.run(work()) == "done"
+    else:
+        assert sync.heartbeat() == "done"
+
+
 def test_a_call_cancelled_as_its_wait_gave_up_reads_as_the_loop_shutting_down(monkeypatch):
     # The same instant, the other outcome: the loop cancelled the call on its
     # way down. Reading its result there raised the future's CancelledError

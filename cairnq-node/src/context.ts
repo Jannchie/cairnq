@@ -1,7 +1,6 @@
 import { DEFAULT_RETRY_BACKOFF_MAX_MS, DEFAULT_RETRY_BACKOFF_MS, failDelayMs } from "./backoff.js";
-import { AlreadySettled, asEnvelope, type FailReason, LostLease } from "./errors.js";
+import { AlreadySettled, asEnvelope, type FailReason, LostLease, TaskCanceled } from "./errors.js";
 import { cancelRequested, type Task } from "./models.js";
-import { TaskCanceled } from "./errors.js";
 import type { SubmitOptions } from "./client.js";
 import type { TaskStore } from "./store/base.js";
 import type { PgSession } from "./store/pg-executor.js";
