@@ -362,9 +362,9 @@ describe("resources", () => {
         input: Parameters<SQLiteStore["claimSession"]>[0],
         plan: Parameters<SQLiteStore["claimSession"]>[1],
       ): Promise<T | undefined> {
-        return super.claimSession(input, (claim) => {
+        return super.claimSession(input, (claim, heads) => {
           sessions++;
-          return plan(claim);
+          return plan(claim, heads);
         }) as Promise<T | undefined>;
       }
     }
@@ -405,7 +405,7 @@ describe("resources", () => {
         input: Parameters<SQLiteStore["claimSession"]>[0],
         plan: Parameters<SQLiteStore["claimSession"]>[1],
       ): Promise<T | undefined> {
-        return super.claimSession(input, (claim) =>
+        return super.claimSession(input, (claim, heads) =>
           plan(async (names, limit) => {
             const rows = await claim(names, limit);
             if (rows.length && !done) {
@@ -413,7 +413,7 @@ describe("resources", () => {
               worker.task("render", { resource: "gpu" }, render);
             }
             return rows;
-          }),
+          }, heads),
         ) as Promise<T | undefined>;
       }
     }
@@ -452,7 +452,7 @@ describe("resources", () => {
         input: Parameters<SQLiteStore["claimSession"]>[0],
         plan: Parameters<SQLiteStore["claimSession"]>[1],
       ): Promise<T | undefined> {
-        return super.claimSession(input, (claim) =>
+        return super.claimSession(input, (claim, heads) =>
           plan(async (names, limit) => {
             const rows = await claim(names, limit);
             if (rows.length && !done) {
@@ -460,7 +460,7 @@ describe("resources", () => {
               worker.task("render", { resource: "gpu" }, hold);
             }
             return rows;
-          }),
+          }, heads),
         ) as Promise<T | undefined>;
       }
     }
