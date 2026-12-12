@@ -257,7 +257,10 @@ because `BEGIN IMMEDIATE` already serializes every keyed transaction. A new
 dialect MUST ship a `lock_key.sql` with equivalent serialization.
 
 **A purged task frees its key.** The key row cascades away with the task
-(`ON DELETE CASCADE`), so a later keyed submit inserts a new task under that
+(`ON DELETE CASCADE`; the cascade finds it through `cairnq_task_keys_task_idx`,
+migration `0011`, because neither dialect indexes the referencing side of a
+foreign key on its own and each deleted task would otherwise read the whole key
+table), so a later keyed submit inserts a new task under that
 key, whatever the conflict strategy — and an implementation must re-read the
 task inside the keyed transaction, treating a vanished task as "key free"
 (on Postgres a concurrent purge can remove it between the transaction's
@@ -699,7 +702,7 @@ contract that an existing SDK could get wrong.
 
 Ordinals are **one sequence shared by both dialects**, so a dialect may have no
 file at an ordinal — `0003` is the Postgres-only LISTEN/NOTIFY trigger, and SQLite
-goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009. A migration that closes an ordinal sets
+goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011. A migration that closes an ordinal sets
 `schema_version` to it in *every* dialect it ships in, so the two never report
 different numbers for the same schema. (`0003` predates this rule and sets nothing, which is why both dialects
 read 2 until 0004 takes them to 4.)
