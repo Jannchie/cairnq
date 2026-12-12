@@ -480,9 +480,10 @@ export class SQLiteStore extends TaskStore {
           bound[name] = JSON.stringify(params[name]);
           break;
         case "names":
+        case "attempts":
           // json_each needs a JSON array; null stays null so the SQL's
-          // `:names is null` arm means "no filter".
-          bound[name] = params.names == null ? null : JSON.stringify(params.names);
+          // `:names is null` / `:attempts is null` arm means "no filter".
+          bound[name] = params[name] == null ? null : JSON.stringify(params[name]);
           break;
         case "retryable":
         case "reset_attempt":

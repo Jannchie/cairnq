@@ -180,6 +180,44 @@ async def test_notify_wakes_worker_and_waiter_beating_the_poll_floor(pg_client):
         await store.close()
 
 
+# The wait loop spends part of every beat reading the status rather than
+# waiting. A task that finishes during that round trip has sent its one
+# notification before the loop gets round to listening, and the loop used to
+# sleep a whole interval on a task that was already done. The stub finishes the
+# task inside a probe and hands back the stale answer, which is that race with
+# the timing pinned. By id that is the first probe. By key it is the second: the
+# first only tells the wait which task to watch, and is repeated in any case, so
+# a completion inside it would prove nothing about the watch.
+@pytest.mark.parametrize("mode", ["id", "key"])
+async def test_keeps_a_completion_that_lands_while_wait_reads_the_status(pg_client, mode):
+    store = pg_client.store
+    t = await pg_client.submit("job", {}, key="k")
+    await store.claim(queues=["default"], worker_id="w1", lease_ms=5000)
+    await wait_for(store._listener_ready)  # starts the LISTEN connection
+
+    probe = "get_status" if mode == "id" else "get_status_by_key"
+    real_probe = getattr(store, probe)
+    probes = 0
+
+    async def stale_probe(subject):
+        nonlocal probes
+        ref = await real_probe(subject)
+        probes += 1
+        if probes == (1 if mode == "id" else 2):
+            await store.complete(task_id=t.id, worker_id="w1", result={"ok": True})
+            await asyncio.sleep(0.2)  # the notification arrives; nobody is waiting
+        return ref
+
+    setattr(store, probe, stale_probe)
+    t0 = perf_counter()
+    if mode == "id":
+        done = await pg_client.wait(t.id, timeout_ms=10_000, poll_ms=4_000, max_poll_ms=4_000)
+    else:
+        done = await pg_client.wait_by_key("k", timeout_ms=10_000, poll_ms=4_000, max_poll_ms=4_000)
+    assert done.status == "succeeded"
+    assert perf_counter() - t0 < 2.0
+
+
 async def test_worker_end_to_end(pg_client):
     worker = Worker.postgres(DSN, queues=["default"], poll_interval_ms=50)
 

@@ -11,7 +11,7 @@
 
 import { beforeEach, expect, it } from "vitest";
 
-import { type CairnQ, LostLease, TaskError } from "../src/index.js";
+import { AlreadySettled, type CairnQ, LostLease, TaskError } from "../src/index.js";
 import { isRunning } from "../src/models.js";
 import type { Task } from "../src/index.js";
 import { describeBackends } from "./backends.js";
@@ -474,9 +474,10 @@ describeBackends("batch delivery", (backend) => {
     // ones. Without that, progress() after a succeed() reaches the store, fails
     // the ownership check on a terminal row, and reports LostLease — telling the
     // handler another worker took its task when it had simply already finished
-    // it, and flipping lostLease on the way out.
+    // it, and flipping lostLease on the way out. It is refused under its own
+    // name instead.
     const worker = backend.worker({ pollIntervalMs: 20 });
-    let raised = false;
+    let raised: unknown;
     let lost: boolean | undefined;
 
     worker.task("early", async (ctx) => {
@@ -484,7 +485,7 @@ describeBackends("batch delivery", (backend) => {
       try {
         await ctx.progress(0.5, "too late");
       } catch (err) {
-        raised = err instanceof LostLease;
+        raised = err;
       }
       lost = ctx.lostLease;
     });
@@ -492,9 +493,63 @@ describeBackends("batch delivery", (backend) => {
     const ids = await submitMany("early", 1, () => ({}));
     const tasks = await drain(ids, worker);
 
-    expect(raised).toBe(true); // the write is refused, as before
-    expect(lost).toBe(false); // but the lease state is not corrupted
+    expect(raised).toBeInstanceOf(AlreadySettled); // the write is refused
+    expect(raised).not.toBeInstanceOf(LostLease); // but not as a lost lease
+    expect(lost).toBe(false); // and the lease state is not corrupted
     expect(tasks.get(ids[0])!.status).toBe("succeeded");
+  });
+
+  it("confines a lost lease to the task that lost it", async () => {
+    // One task of a batch loses its lease and the handler lets the LostLease
+    // out. That says something about one task. The worker used to read it as
+    // "record nothing for this call": the neighbours, still leased and now
+    // without a heartbeat, sat `running` until the lease ran out, each paying
+    // an attempt, with no error to say why. A 60s lease makes that visible —
+    // nothing here can go terminal by expiry within the test.
+    const worker = backend.worker({ pollIntervalMs: 20, concurrency: 2, leaseMs: 60_000 });
+
+    worker.task("embed", { batch: 3 }, async (items) => {
+      // Stand in for another worker having taken items[0]: the row leaves
+      // `running` behind this context's back, so its next write is refused.
+      await client.store.succeed({
+        taskId: items[0].taskId,
+        workerId: worker.workerId,
+        result: { by: "someone else" },
+      });
+      await items[0].progress(0.5); // throws LostLease, uncaught
+    });
+
+    const ids = await submitMany("embed", 3, () => ({}), { maxAttempts: 1 });
+    const tasks = await drain(ids, worker);
+
+    const byStatus = [...tasks.values()].map((t) => t.status).sort();
+    expect(byStatus).toEqual(["failed", "failed", "succeeded"]);
+    for (const task of tasks.values()) {
+      if (task.status !== "failed") continue;
+      expect(task.error.type).toBe("LostLease");
+      expect(task.attempt).toBe(1);
+    }
+  });
+
+  it("fails the rest of a batch when the handler writes to a settled task", async () => {
+    // The deterministic version of the same hole: progress() on an item the
+    // handler already succeeded used to raise LostLease, and so abandoned the
+    // whole batch on every delivery — one task advancing per lease period.
+    const worker = backend.worker({ pollIntervalMs: 20, concurrency: 2, leaseMs: 60_000 });
+
+    worker.task("embed", { batch: 3 }, async (items) => {
+      await items[0].succeed({ ok: true });
+      await items[0].progress(1); // throws AlreadySettled, uncaught
+    });
+
+    const ids = await submitMany("embed", 3, () => ({}), { maxAttempts: 1 });
+    const tasks = await drain(ids, worker);
+
+    const byStatus = [...tasks.values()].map((t) => t.status).sort();
+    expect(byStatus).toEqual(["failed", "failed", "succeeded"]);
+    for (const task of tasks.values()) {
+      if (task.status === "failed") expect(task.error.type).toBe("AlreadySettled");
+    }
   });
 
   it("rejects a non-positive batch size at registration", () => {
