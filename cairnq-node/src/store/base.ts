@@ -1089,6 +1089,23 @@ export abstract class TaskStore {
   }
 
   /**
+   * Give a running task back unfinished: `queued` again, claimable at once, and
+   * with the attempt its claim counted handed back — or `canceled`, if a cancel
+   * was requested while it ran. What a worker does with a handler it has to
+   * abandon at shutdown, so that an interrupted attempt is not charged as a
+   * failed one. Ownership-checked like every other settlement — by attempt,
+   * not by the lease's clock: a stopping worker whose heartbeat failed still
+   * holds what nobody has recovered, and that is when giving it back matters.
+   */
+  async release(input: { taskId: string; workerId: string; attempt?: number }): Promise<Task> {
+    return this.ownedWrite("release", input.taskId, {
+      id: input.taskId,
+      worker_id: input.workerId,
+      attempt: input.attempt ?? null,
+    });
+  }
+
+  /**
    * `complete`, with the caller's own writes committed in the same transaction.
    *
    * `fn` runs first and whatever it returns becomes the task's result; the

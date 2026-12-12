@@ -62,9 +62,9 @@
         "task", "worker_id"
       ],
       "internal": [
-        "attempt", "close_if_owned", "context", "deliveries", "fail_no_handler",
+        "arm_grace", "attempt", "close_if_owned", "context", "deliveries", "fail_no_handler",
         "idle", "install_signals", "loop", "outcome_of", "report", "run_call",
-        "safe_fail", "settle_each", "sleep_or_stop", "start_heartbeat",
+        "safe_fail", "safe_release", "settle_each", "sleep_or_stop", "start_heartbeat",
         "succeed_one"
       ],
       "only_node": [],
@@ -80,7 +80,7 @@
       "shared": [
         "attempt", "canceled", "correlation_id", "fail", "heartbeat", "lost_lease", "max_attempts",
         "metadata", "name", "payload", "progress", "queue", "root_id", "settled",
-        "submit", "succeed", "succeed_in", "task_id", "wait", "worker_id"
+        "stopping", "submit", "succeed", "succeed_in", "task_id", "wait", "worker_id"
       ],
       "internal": ["mark_lease_lost", "mark_settled", "observe", "observe_cancel", "owned", "require_lease"],
       "only_node": [

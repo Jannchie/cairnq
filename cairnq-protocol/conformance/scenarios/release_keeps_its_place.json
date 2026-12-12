@@ -1,0 +1,16 @@
+{
+  "name": "release_keeps_its_place",
+  "description": "release leaves run_at_ms alone, so the task goes back to where it stood in the queue: it is claimed again ahead of work submitted after it, not behind it. (Lease recovery re-stamps run_at_ms; an interrupted task did nothing to earn the back of the backlog.)",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {} }, "save": "first" },
+    { "op": "sleep", "args": { "ms": 20 } },
+    { "op": "submit", "args": { "name": "job", "payload": {} }, "save": "second" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000, "limit": 1 }, "save": "c", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$c.0.id", "equalsRef": "$first.id" },
+    { "op": "sleep", "args": { "ms": 20 } },
+    { "op": "release", "args": { "id": "$first.id", "worker_id": "w1" }, "save": "r", "expect": { "equals": { "status": "queued" } } },
+    { "op": "expect", "target": "$r.run_at_ms", "equalsRef": "$first.run_at_ms" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w2", "lease_ms": 5000, "limit": 1 }, "save": "c2", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$c2.0.id", "equalsRef": "$first.id" }
+  ]
+}

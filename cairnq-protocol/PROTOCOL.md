@@ -97,6 +97,7 @@ running -> succeeded           (complete / succeed, no pending cancel)
 running -> failed              (fail, terminal)
 running -> queued              (fail retryable & attempt<max & no pending cancel;
                                 or lease recovery under the same condition)
+running -> queued              (release, no pending cancel; hands the attempt back)
 queued  -> canceled            (cancel)
 queued  -> failed              (expire_queued, expire_one: `expires_at_ms` passed unclaimed)
 running -> (cancel_requested)  (cancel; cooperative — worker exits via ctx.canceled())
@@ -178,7 +179,7 @@ A worker **leases** a task rather than popping it:
   other's tasks, which is exactly the cross-language deployment this protocol
   exists for.
 - `heartbeat` extends `lease_until_ms`. All worker writes
-  (`heartbeat/progress/succeed/complete/fail`) are **ownership-checked**:
+  (`heartbeat/progress/succeed/complete/fail/release`) are **ownership-checked**:
   `status='running' AND worker_id=:worker_id AND attempt=:attempt`.
   Zero rows updated ⇒ this attempt no longer holds the task (it was recovered,
   and possibly claimed again) ⇒ the SDK raises `LostLease`.
@@ -205,6 +206,14 @@ A worker **leases** a task rather than popping it:
   window either. A caller that resets attempts on tasks whose handlers may
   still be alive should wait one heartbeat interval of that worker first — a
   third of its lease.
+
+  `release` is the other: it hands the attempt back, so the claim after it
+  counts the same number again, and under the same `worker_id` a write left
+  over from the released attempt would pass the check against the new one.
+  The store does not close that; the SDK does. An SDK MUST flag the context
+  lease-lost before it writes the release, which refuses that attempt's later
+  writes locally, and only a worker that is stopping releases — it claims
+  nothing afterwards, and a worker's id is not used by another instance.
 - **`:attempt` may be `NULL`, and then the check is `(running, worker_id)`
   alone.** That is for a caller that holds a task id and a worker id and nothing
   else — a test, an operator's script. An SDK's worker and task context MUST
@@ -230,6 +239,44 @@ A worker **leases** a task rather than popping it:
   check covers what follows: the same worker may re-claim the task
   under the same `worker_id`, and a leftover handler's write would otherwise
   pass the ownership check against the *new* attempt.
+- **A worker that is stopping gives back what it cannot finish.** `release`
+  (ownership-checked, like every settlement) returns a running task to
+  `queued`, claimable immediately, with `attempt` decremented: the attempt the
+  claim counted was interrupted, not failed, so it is not charged — which is
+  what keeps a deploy from failing a task submitted with `max_attempts = 1`.
+  `progress` / `message` are cleared as on any requeue and `error` is left as
+  the last attempt that actually ended wrote it. `run_at_ms` is kept, so the
+  task returns to the place in the queue it was claimed from rather than to
+  the back — unlike lease recovery, which re-stamps it: an expired lease may
+  mean the task took its worker down, an interrupted one did nothing wrong.
+  A task with a cancel requested
+  goes `canceled` instead, attempt unchanged: cancel wins on this path too.
+  On Postgres the requeue fires `cairnq_queued`.
+
+  A start deadline is not lifted. A released task is `queued` again, and
+  `expires_at_ms` holds whenever a task is queued (see "Start deadline"): one
+  that started in time and is released after its deadline is not delivered
+  again and ends `failed` as `expired`, with the attempt it was handed back
+  unspent. So the deploy guarantee above is for tasks without a deadline, or
+  released before it; a task that must survive a deploy however long it ran
+  is submitted without `expires_in_ms`.
+
+  SDKs use it from `stop` with a grace period (`graceMs` / `grace_ms`, or the
+  worker option `stopGraceMs` / `stop_grace_ms` that `serve`'s signal handling
+  uses). The worker stops claiming and handlers see `ctx.stopping`; one still
+  running when the grace ends is abandoned exactly as at the `max_run_ms`
+  ceiling below — flagged lease-lost, its outcome discarded — and each task it
+  had not settled itself is released. A task claimed by a poll that returns
+  after the grace has ended is released without its handler being started.
+  The grace bounds when the tasks go back, not always when `run` returns: the
+  Python SDK cancels an abandoned async handler and waits for it to unwind, so
+  one that suppresses the cancellation holds `run` back until it ends (for up
+  to `max_run_ms` more where that is set). The TypeScript SDK has no handler
+  to cancel and returns at the grace.
+  Without a grace period a stop waits for
+  its handlers without limit, as before. A release that cannot be written
+  falls back to what there was before it existed: the lease expires and
+  recovery redelivers the task, an attempt spent.
 - **A hung handler is bounded by an SDK-side ceiling, not by the protocol.** The
   heartbeat renews the lease for as long as the handler runs, so a handler that
   never returns would hold its task `running` forever. Each SDK offers a worker
@@ -289,8 +336,9 @@ not.
   overdue task is every worker's job. `claimable_probe` has an arm for it, so an overdue task alone is enough
   to open the transaction. On Postgres the transition fires `cairnq_done`.
 - The deadline holds **whenever the task is `queued`**, which includes waiting
-  for a retry or for redelivery after lease recovery: a retry that would start
-  past the deadline is not delivered.
+  for a retry, for redelivery after lease recovery, or after a stopping worker
+  gave it back (`release`): a retry that would start past the deadline is not
+  delivered.
 - A **running** task is unaffected. The deadline bounds the wait for a worker,
   not the work; bounding the work is `max_run_ms`.
 - An explicit `retry` clears `expires_at_ms`. The deadline belonged to the
@@ -411,6 +459,9 @@ Worker-side: `claim` (and its
 specializations), `claim_heads` (the read a worker orders separate draws by —
 see "A claim draws a separate quota per name"), `heartbeat`, `heartbeat_batch`, `progress`, `complete`,
 `succeed`, `fail`.
+
+Also worker-side: `release`, which gives a running task back unfinished (see
+"Lease model").
 
 Connect-time, run by both SDKs before any of the above: `protocol_version` (the
 version guard), `installations` (the schema guard — see "Schema" below) and, on

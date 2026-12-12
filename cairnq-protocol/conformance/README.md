@@ -37,7 +37,7 @@ Client-side: `submit`, `get`, `get_by_key`, `get_status`, `get_status_by_key`
 optional; returns an array of deleted ids), `queue_depth`.
 Worker-side: `claim` (runs lease recovery then claim, like
 the worker loop; returns an array), `heartbeat`, `heartbeat_batch`, `progress`,
-`succeed`, `complete`, `fail`. Control: `sleep` (`{ "ms": n }`), `expect`.
+`succeed`, `complete`, `fail`, `release` (`{ "id", "worker_id" }`). Control: `sleep` (`{ "ms": n }`), `expect`.
 
 `args` keys mirror the SDK call (e.g. `submit` takes `name`, `payload`, `key`,
 `queue`, `conflict`, `max_attempts`, `priority`, `correlation_id`,
