@@ -608,7 +608,8 @@ exception object:
 ```
 
 SDKs wrap a terminal `failed` task's envelope as `TaskFailed` (both SDKs), with
-the envelope's fields unpacked onto the exception.
+the envelope's fields unpacked onto the exception and the id of the task that
+failed beside them.
 
 Errors the *worker* survives — a `claim` that threw, a store write that failed
 while finalizing — are not task state and never reach the database. They go to the

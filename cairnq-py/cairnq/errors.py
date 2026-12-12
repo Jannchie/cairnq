@@ -130,9 +130,14 @@ class TaskTimeout(CairnQError):
 class TaskFailed(CairnQError):
     """A waited-on task ended in `failed`. The envelope's fields are unpacked onto
     the exception — read `e.code` / `e.message` / `e.retryable` / `e.details` instead
-    of indexing `e.error` (the raw envelope stays available on `e.error`)."""
+    of indexing `e.error` (the raw envelope stays available on `e.error`).
 
-    def __init__(self, error: dict[str, Any] | None):
+    `task_id` names the task that failed, as it does on TaskCanceled and
+    TaskTimeout — the handle for `get` or `retry`. It is None only on an error
+    built from a bare envelope, with no task to name."""
+
+    def __init__(self, error: dict[str, Any] | None, task_id: str | None = None):
+        self.task_id = task_id
         self.error = error or {}
         self.type = self.error.get("type", "TaskError")
         self.code = self.error.get("code", "task_error")

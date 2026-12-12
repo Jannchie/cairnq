@@ -130,13 +130,21 @@ export class TaskTimeout extends CairnQError {
 
 /** A waited-on task ended in `failed`. The envelope's fields are unpacked onto the
  * error — read `e.code` / `e.message` / `e.retryable` / `e.details` instead of
- * digging into `e.error` (the raw envelope stays available on `e.error`). */
+ * digging into `e.error` (the raw envelope stays available on `e.error`).
+ *
+ * `taskId` names the task that failed, as it does on TaskCanceled and
+ * TaskTimeout — the handle for `get` or `retry`. It is null only on an error
+ * built from a bare envelope, with no task to name. */
 export class TaskFailed extends CairnQError {
   readonly type: string;
   readonly code: string;
   readonly retryable: boolean;
   readonly details: Record<string, unknown>;
-  constructor(public error: unknown) {
+  readonly taskId: string | null;
+  constructor(
+    public error: unknown,
+    taskId: string | null = null,
+  ) {
     const env = (error ?? {}) as {
       type?: string;
       code?: string;
@@ -150,6 +158,7 @@ export class TaskFailed extends CairnQError {
     this.code = env.code ?? "task_error";
     this.retryable = env.retryable ?? false;
     this.details = env.details ?? {};
+    this.taskId = taskId;
   }
 }
 

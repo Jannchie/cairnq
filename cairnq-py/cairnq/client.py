@@ -289,7 +289,7 @@ class CairnQ:
         if final.succeeded:
             return final.result
         if final.failed:
-            raise TaskFailed(final.error)
+            raise TaskFailed(final.error, final.id)
         raise TaskCanceled(final.id)
 
     async def __aenter__(self) -> "CairnQ":
