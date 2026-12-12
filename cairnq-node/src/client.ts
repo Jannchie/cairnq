@@ -1,10 +1,17 @@
 import { type RetentionOptions, RetentionSweeper } from "./retention.js";
-import { TaskCanceled, TaskFailed } from "./errors.js";
+import { TaskCanceled, TaskFailed, TaskTimeout } from "./errors.js";
 import { isFailed, isSucceeded, type Task, type TaskRef, type TaskStatus } from "./models.js";
 import { SQLiteStore } from "./store/sqlite.js";
 import { PostgresStore } from "./store/postgres.js";
 import type { PgExecutor } from "./store/pg-executor.js";
-import type { Conflict, ListInput, PurgeInput, TaskStore } from "./store/base.js";
+import { explainTimeout, serves, type WorkerInfo } from "./presence.js";
+import type {
+  CancelOptions,
+  Conflict,
+  ListInput,
+  PurgeInput,
+  TaskStore,
+} from "./store/base.js";
 import { type TaskDef, taskName } from "./task.js";
 import { DEFAULT_WAIT_TIMEOUT_MS, type PollOptions, pollWait, pollWaitByKey } from "./wait.js";
 
@@ -20,6 +27,15 @@ export interface SubmitOptions {
   metadata?: unknown;
   /** Run no earlier than this many ms from now. */
   delayMs?: number;
+  /**
+   * Give up on the task if no worker has started it this many ms from now: it
+   * is then never handed to a handler and ends `failed` with code `expired`.
+   * Bounds the wait for a worker, not the work — a task already running when
+   * the deadline passes runs on, but one that returns to the queue after it
+   * (a retry, a recovered lease) is not started again. Counted from submit,
+   * so it must exceed `delayMs`.
+   */
+  expiresInMs?: number;
 }
 
 /** The wait loop's knobs with the timeout optional (default 30s) — the public
@@ -28,7 +44,17 @@ export type WaitOptions = Partial<PollOptions>;
 
 /** submit + wait in one call: the submit's options and the wait's, together.
  * `timeoutMs` bounds the wait, not the task. */
-export interface CallOptions extends SubmitOptions, WaitOptions {}
+export interface CallOptions extends SubmitOptions, WaitOptions {
+  /**
+   * Cancel the task when the wait times out, so work nobody is waiting for is
+   * not run: a task still queued ends `canceled`, one already running is
+   * asked to stop. The TaskTimeout is thrown either way, and its `task` is
+   * the task as the cancel left it — or as it ended, if it settled just
+   * before the cancel. With a `key`, this cancels the task the
+   * key resolved to — including one another caller's submit is sharing.
+   */
+  cancelOnTimeout?: boolean;
+}
 
 /** Options this handle configures on the store it wraps, rather than the
  * store's own constructor arguments. */
@@ -131,7 +157,7 @@ export class CairnQ {
    * target queue is at its limit, and raises QueueFull if it stays there for
    * `maxQueueWaitMs` — a soft limit across several producers. */
   submit(name: string, payload?: unknown, opts?: SubmitOptions): Promise<Task>;
-  submit<P, R>(task: TaskDef<P, R>, payload?: P, opts?: SubmitOptions): Promise<Task>;
+  submit<P, R>(task: TaskDef<P, R>, payload?: P, opts?: SubmitOptions): Promise<Task<P, R>>;
   submit(task: string | TaskDef, payload?: unknown, opts: SubmitOptions = {}): Promise<Task> {
     // Fields picked explicitly rather than spread, so the type is the truth:
     // store-level SubmitInput accepts more (parentId and friends, which
@@ -146,6 +172,7 @@ export class CairnQ {
       priority: opts.priority,
       metadata: opts.metadata,
       delayMs: opts.delayMs,
+      expiresInMs: opts.expiresInMs,
     });
   }
 
@@ -157,11 +184,11 @@ export class CairnQ {
     return this._store.queueDepth(queue, maxDepth);
   }
 
-  get(taskId: string): Promise<Task | null> {
+  get<P = any, R = any>(taskId: string): Promise<Task<P, R> | null> {
     return this._store.get(taskId);
   }
 
-  getByKey(key: string): Promise<Task | null> {
+  getByKey<P = any, R = any>(key: string): Promise<Task<P, R> | null> {
     return this._store.getByKey(key);
   }
 
@@ -176,16 +203,32 @@ export class CairnQ {
     return this._store.getStatusByKey(key);
   }
 
+  /**
+   * Tasks matching the filters, newest first. Page through them with
+   * `beforeId` — the id of the last task of one page — rather than `offset`:
+   *
+   *     let page = await tasks.list({ status: "failed" });
+   *     while (page.length) {
+   *       ...
+   *       page = await tasks.list({ status: "failed", beforeId: page.at(-1)!.id });
+   *     }
+   */
   list(input?: ListInput): Promise<Task[]> {
     return this._store.list(input);
   }
 
-  cancel(taskId: string): Promise<Task | null> {
-    return this._store.cancel(taskId);
+  /** Cancel a task: a queued one ends `canceled` at once, a running one is
+   * asked to stop (`ctx.canceled()`). Resolves null for a task that is
+   * already terminal or unknown.
+   *
+   * `ifQueued` cancels only a task no worker has right now, atomically: null
+   * then also means "a worker has it", and it was left alone. */
+  cancel(taskId: string, opts?: CancelOptions): Promise<Task | null> {
+    return this._store.cancel(taskId, opts);
   }
 
-  cancelByKey(key: string): Promise<Task | null> {
-    return this._store.cancelByKey(key);
+  cancelByKey(key: string, opts?: CancelOptions): Promise<Task | null> {
+    return this._store.cancelByKey(key, opts);
   }
 
   retry(taskId: string, opts?: { resetAttempt?: boolean }): Promise<Task | null> {
@@ -220,16 +263,47 @@ export class CairnQ {
     return this._store.stats(queue);
   }
 
+  /**
+   * The workers running right now, as each last reported itself: the queues it
+   * claims from and the task names it has handlers for.
+   *
+   * A worker is listed from before its first claim until it stops, or for a few
+   * report intervals after it dies. One on an SDK from before workers reported,
+   * or started with `presenceIntervalMs: 0`, runs tasks without being listed.
+   */
+  listWorkers(): Promise<WorkerInfo[]> {
+    return this._store.listWorkers();
+  }
+
+  /**
+   * Whether a running worker reports a handler for `name` — on `queue`, when
+   * one is given. The question a queued task cannot answer for itself: it looks
+   * the same with nobody there to run it as with everybody busy.
+   *
+   * False means no worker *reports* one; see `listWorkers` for who does not.
+   */
+  async hasWorker(name: string | TaskDef, opts: { queue?: string } = {}): Promise<boolean> {
+    const wanted = taskName(name);
+    return (await this._store.listWorkers()).some((w) => serves(w, wanted, opts.queue));
+  }
+
   /** Wait for a task to finish. Resolves with the terminal Task (any status);
    * throws TaskTimeout without stopping the task, so `wait(err.taskId)` picks the
-   * same wait back up — from another process, or after a longer deadline. */
-  wait(taskId: string, opts: WaitOptions = {}): Promise<Task> {
+   * same wait back up — from another process, or after a longer deadline.
+   *
+   * Takes the id, or the task `submit` returned — in which case the terminal
+   * task carries the same payload and result types, and checking its `status`
+   * is all it takes to read `result` or `error` without a cast. */
+  wait<P = any, R = any>(taskId: string, opts?: WaitOptions): Promise<Task<P, R>>;
+  wait<P, R>(task: Task<P, R>, opts?: WaitOptions): Promise<Task<P, R>>;
+  wait(task: string | Task, opts: WaitOptions = {}): Promise<Task> {
+    const taskId = typeof task === "string" ? task : task.id;
     // `??`, not a spread default: a caller forwarding `timeoutMs: undefined`
     // (call() does) must still get the default, and a spread would override it.
     return pollWait(this._store, taskId, {
       ...opts,
       timeoutMs: opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-    });
+    }).catch((err) => explainTimeout(this._store, err));
   }
 
   /** Wait for whatever task the `key` currently points at — the cross-process
@@ -237,11 +311,11 @@ export class CairnQ {
    * that held it is gone. Re-resolves the key on each poll, so a `replace`
    * landing mid-wait moves the wait onto the new task, and a key with no task
    * yet is waited for rather than rejected. */
-  waitByKey(key: string, opts: WaitOptions = {}): Promise<Task> {
+  waitByKey<P = any, R = any>(key: string, opts: WaitOptions = {}): Promise<Task<P, R>> {
     return pollWaitByKey(this._store, key, {
       ...opts,
       timeoutMs: opts.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
-    });
+    }).catch((err) => explainTimeout(this._store, err));
   }
 
   /** submit + wait. Resolves with the result on success; rejects with
@@ -250,15 +324,29 @@ export class CairnQ {
    *
    * `timeoutMs` bounds the wait, not the task: on timeout the task runs on,
    * and `wait(err.taskId)` — or `waitByKey`, from a process that only has the
-   * key — resumes the wait rather than starting the work over. */
+   * key — resumes the wait rather than starting the work over. Pass
+   * `cancelOnTimeout` to cancel it instead, or `expiresInMs` to have it never
+   * start once it is too late to be useful. */
   async call(name: string, payload?: unknown, opts?: CallOptions): Promise<unknown>;
   async call<P, R>(task: TaskDef<P, R>, payload?: P, opts?: CallOptions): Promise<R>;
   async call(task: string | TaskDef, payload?: unknown, opts: CallOptions = {}): Promise<unknown> {
-    const { timeoutMs, pollMs, maxPollMs, ...submit } = opts;
+    const { timeoutMs, pollMs, maxPollMs, cancelOnTimeout, ...submit } = opts;
     const created = await this.submit(taskName(task), payload, submit);
-    const final = await this.wait(created.id, { timeoutMs, pollMs, maxPollMs });
+    let final: Task;
+    try {
+      final = await this.wait(created.id, { timeoutMs, pollMs, maxPollMs });
+    } catch (err) {
+      if (cancelOnTimeout && err instanceof TaskTimeout) {
+        // Null means it settled between the last poll and here, so the
+        // snapshot the wait took is one read behind: report the task as it
+        // ended. (Still null if it has been purged since.)
+        const latest = (await this.cancel(created.id)) ?? (await this.get(created.id));
+        if (latest) err.task = latest;
+      }
+      throw err;
+    }
     if (isSucceeded(final)) return final.result;
-    if (isFailed(final)) throw new TaskFailed(final.error);
+    if (isFailed(final)) throw new TaskFailed(final.error, final.id);
     throw new TaskCanceled(final.id);
   }
 }

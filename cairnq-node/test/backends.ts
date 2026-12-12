@@ -87,7 +87,7 @@ class PostgresBackend implements Backend {
   }
 
   async truncate(): Promise<void> {
-    await this.admin!.query("truncate cairnq_tasks, cairnq_task_keys");
+    await this.admin!.query("truncate cairnq_tasks, cairnq_task_keys, cairnq_workers");
   }
 
   async client(opts: ClientOptions = {}): Promise<CairnQ> {

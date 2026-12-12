@@ -1,0 +1,27 @@
+{
+  "name": "worker_presence_lapses",
+  "description": "A report stands only for its ttl: a worker that stops reporting is no longer listed once it lapses, even before anything removes its row, and the sweep then removes lapsed rows only — a worker still reporting is left alone",
+  "steps": [
+    { "op": "worker_beat", "args": { "worker_id": "dead", "queues": ["q1"], "names": ["a"], "ttl_ms": 100 } },
+    { "op": "worker_beat", "args": { "worker_id": "live", "queues": ["q1"], "names": ["b"], "ttl_ms": 60000 } },
+    { "op": "list_workers", "expect": { "length": 2 } },
+
+    { "op": "sleep", "args": { "ms": 400 } },
+
+    { "op": "list_workers", "save": "listed", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$listed.0", "equals": { "worker_id": "live" } },
+    { "op": "has_worker", "args": { "name": "a" }, "save": "lapsed" },
+    { "op": "expect", "target": "$lapsed", "equalsRef": false },
+    { "op": "has_worker", "args": { "name": "b" }, "save": "standing" },
+    { "op": "expect", "target": "$standing", "equalsRef": true },
+
+    { "op": "worker_gone", "args": {}, "save": "swept", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$swept.0", "equalsRef": "dead" },
+    { "op": "worker_gone", "args": {}, "expect": { "length": 0 } },
+    { "op": "list_workers", "expect": { "length": 1 } },
+
+    { "op": "worker_beat", "args": { "worker_id": "dead", "queues": ["q1"], "names": ["a"], "ttl_ms": 60000 } },
+    { "op": "has_worker", "args": { "name": "a" }, "save": "back" },
+    { "op": "expect", "target": "$back", "equalsRef": true }
+  ]
+}

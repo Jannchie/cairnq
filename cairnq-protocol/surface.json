@@ -46,6 +46,7 @@
     "CairnQ": {
       "shared": [
         "call", "cancel", "cancel_by_key", "close", "connect", "get", "get_by_key",
+        "has_worker", "list_workers",
         "get_status", "get_status_by_key", "list", "postgres", "purge",
         "queue_depth", "retry", "retry_by_key", "sqlite", "stats", "store",
         "submit", "sweep", "wait", "wait_by_key"
@@ -77,7 +78,7 @@
 
     "TaskContext": {
       "shared": [
-        "attempt", "canceled", "correlation_id", "fail", "heartbeat", "lost_lease",
+        "attempt", "canceled", "correlation_id", "fail", "heartbeat", "lost_lease", "max_attempts",
         "metadata", "name", "payload", "progress", "queue", "root_id", "settled",
         "submit", "succeed", "succeed_in", "task_id", "wait", "worker_id"
       ],
@@ -100,9 +101,11 @@
   "modules": {
     "shared": [
       "AlreadyExists",
+      "AlreadySettled",
       "CairnQ",
       "CairnQError",
       "Conflict",
+      "ErrorEnvelope",
       "ListenUnavailable",
       "LostLease",
       "PgExecutor",
@@ -128,6 +131,7 @@
       "TaskTimeout",
       "UnsupportedBackend",
       "Worker",
+      "WorkerInfo",
       "create_pool_executor",
       "is_terminal_status"
     ],
@@ -135,6 +139,7 @@
       {
         "members": [
           "CallOptions",
+          "CancelOptions",
           "ClientOptions",
           "ListInput",
           "PurgeInput",

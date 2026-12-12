@@ -1,0 +1,38 @@
+{
+  "name": "list_keyset",
+  "description": "list returns tasks newest first; before_id continues from a task's id, returning only older tasks, combines with the other filters, and returns nothing before the oldest task",
+  "steps": [
+    { "op": "submit", "args": { "name": "alpha", "payload": {} }, "save": "a" },
+    { "op": "sleep", "args": { "ms": 5 } },
+    { "op": "submit", "args": { "name": "beta", "payload": {} }, "save": "b" },
+    { "op": "sleep", "args": { "ms": 5 } },
+    { "op": "submit", "args": { "name": "alpha", "payload": {} }, "save": "c" },
+    { "op": "sleep", "args": { "ms": 5 } },
+    { "op": "submit", "args": { "name": "beta", "payload": {} }, "save": "d" },
+
+    { "op": "list", "args": {}, "save": "all", "expect": { "length": 4 } },
+    { "op": "expect", "target": "$all.0.id", "equalsRef": "$d.id" },
+    { "op": "expect", "target": "$all.1.id", "equalsRef": "$c.id" },
+    { "op": "expect", "target": "$all.2.id", "equalsRef": "$b.id" },
+    { "op": "expect", "target": "$all.3.id", "equalsRef": "$a.id" },
+
+    { "op": "list", "args": { "limit": 2 }, "save": "first", "expect": { "length": 2 } },
+    { "op": "expect", "target": "$first.0.id", "equalsRef": "$d.id" },
+    { "op": "expect", "target": "$first.1.id", "equalsRef": "$c.id" },
+
+    { "op": "list", "args": { "limit": 2, "before_id": "$first.1.id" }, "save": "second", "expect": { "length": 2 } },
+    { "op": "expect", "target": "$second.0.id", "equalsRef": "$b.id" },
+    { "op": "expect", "target": "$second.1.id", "equalsRef": "$a.id" },
+
+    { "op": "list", "args": { "limit": 2, "before_id": "$second.1.id" }, "expect": { "length": 0 } },
+
+    { "op": "list", "args": { "name": "alpha", "before_id": "$d.id" }, "save": "alphas", "expect": { "length": 2 } },
+    { "op": "expect", "target": "$alphas.0.id", "equalsRef": "$c.id" },
+    { "op": "expect", "target": "$alphas.1.id", "equalsRef": "$a.id" },
+
+    { "op": "list", "args": { "name": "alpha", "before_id": "$c.id" }, "save": "older", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$older.0.id", "equalsRef": "$a.id" },
+
+    { "op": "list", "args": { "name": "beta", "before_id": "$b.id" }, "expect": { "length": 0 } }
+  ]
+}

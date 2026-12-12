@@ -36,13 +36,29 @@ import { TaskFailed, TaskTimeout } from "cairnq";
 try {
   const result = await tasks.call("summary.create", { text }, { timeoutMs: 10_000 });
 } catch (err) {
-  if (err instanceof TaskFailed) log(err.code, err.message, err.retryable); // envelope fields
+  if (err instanceof TaskFailed) log(err.taskId, err.code, err.message, err.retryable); // envelope fields
   else if (err instanceof TaskTimeout) {
     // The task keeps running — resume the wait instead of submitting again.
     const result = await tasks.wait(err.taskId, { timeoutMs: 60_000 });
     // …or tasks.waitByKey(key), from a process that never held the id.
   }
 }
+```
+
+Work that is only worth doing if it starts soon:
+
+```ts
+// Nobody reads this answer after 2s: never start it late (it ends `failed`,
+// code `expired`), and cancel it if the wait gives up first.
+await tasks.call("embed.query", { text }, {
+  timeoutMs: 2_000,
+  expiresInMs: 2_000,
+  cancelOnTimeout: true,
+});
+
+// Cancel only if no worker has it — one statement, no read-then-cancel race.
+// null: it is running (left untouched), already finished, or unknown.
+const dropped = await tasks.cancel(task.id, { ifQueued: true });
 ```
 
 Inspect a task by id/key:
@@ -62,7 +78,16 @@ export const summarize = defineTask<{ text: string }, { summary: string }>("summ
 
 worker.task(summarize, async (ctx, payload) => ({ summary: await run(payload.text) }));
 const { summary } = await tasks.call(summarize, { text }); // typed result, no cast
+
+// without the throw: submit() and wait() carry the types, `status` narrows the task
+const done = await tasks.wait(await tasks.submit(summarize, { text }));
+if (done.status === "succeeded") use(done.result.summary);
+else if (done.status === "failed") log(done.error.code, done.error.message); // ErrorEnvelope
 ```
+
+`Task<P, R>` types `payload` and `result`; `result` is `R` only when `status` is
+`"succeeded"`, and `error` is an `ErrorEnvelope` when it is `"failed"`. Reading by
+id or key, name the types yourself: `tasks.get<In, Out>(id)`.
 
 Opt-in: every API still accepts a plain name string (cross-language callers use it).
 
@@ -73,7 +98,8 @@ const worker = Worker.sqlite("tasks.db", {
   concurrency: 4,          // handler calls at once (a batch call counts as one)
   retryBackoffMs: 1_000,   // window doubles per attempt, capped at retryBackoffMaxMs (30s),
                            // jittered over its upper half; 0 disables
-  onError: (err, info) => log.warn({ err, ...info }), // claims/writes the loop survived
+  onError: (err, info) => log.warn({ err, ...info }), // claims/writes the loop survived,
+                                                      // and idle Postgres connections lost
 });
 
 // Nothing else deletes rows, so give the client a retention cutoff — it sweeps
@@ -81,6 +107,12 @@ const worker = Worker.sqlite("tasks.db", {
 // retention is the same option in its wider forms: a per-status map, or a list
 // of RetentionRule filtering by anything purge() can (queue, status, name).
 const tasks = CairnQ.sqlite("tasks.db", { retention: 7 * 24 * 3600_000 });
+
+// Workers report the queues and names they serve (every presenceIntervalMs,
+// 15s by default; 0 turns it off), so "is anyone there to run this?" has an
+// answer. A wait that times out on a queued task carries it as err.servedBy.
+await tasks.hasWorker("long.job", { queue: "default" });
+await tasks.listWorkers();
 ```
 
 A handler that does real side effects should bail out when it loses its lease —

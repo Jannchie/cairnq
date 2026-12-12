@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import logging
 import signal
 from collections import defaultdict
 from collections.abc import Awaitable
@@ -16,6 +17,7 @@ from ._backoff import (
     retry_delay_ms,
 )
 from ._ids import new_id
+from ._presence import DEFAULT_PRESENCE_INTERVAL_MS, start_presence
 from .backpressure import DEFAULT_MAX_WAIT_MS, QueueDepthLimit
 from .context import TaskContext
 from .errors import (
@@ -32,7 +34,7 @@ from .store.sqlite import SQLiteStore
 
 Handler = Callable[..., Any]
 # Where an error the worker recovered from came from.
-ErrorPhase = Literal["claim", "execute"]
+ErrorPhase = Literal["claim", "execute", "presence"]
 OnError = Callable[[BaseException, dict[str, Any]], None]
 
 # retry_delay_ms and the two backoff defaults are imported above rather than
@@ -44,8 +46,57 @@ OnError = Callable[[BaseException, dict[str, Any]], None]
 CLAIM_ERROR_BACKOFF_S = 0.25
 
 
+_log = logging.getLogger("cairnq")
+
+
 class _AttemptTimeout(Exception):
     """Internal: an attempt outran max_run_ms and was abandoned."""
+
+
+class _HandlerCancelled(Exception):
+    """Internal: the handler ended in a CancelledError nobody sent it.
+
+    A handler that awaits something which gets cancelled — a child task, a
+    future, an anyio cancel scope leaking out — raises CancelledError without
+    the worker having cancelled anything. That is a BaseException, so it used to
+    pass every `except Exception` on the way out and leave the task `running`
+    with nothing recorded, to be redelivered only when its lease expired. It is
+    a handler failure like any other and is recorded as one."""
+
+
+def _cancelled_envelope(name: str) -> dict[str, Any]:
+    return error_envelope(
+        type="CancelledError",
+        code="handler_error",
+        message=f"handler for {name!r} raised CancelledError: something it awaited "
+        "was cancelled",
+        retryable=True,
+    )
+
+
+def _check_on_error(on_error: Any) -> None:
+    """Refuse an `on_error` that cannot be called as `on_error(exc, info)`.
+
+    The hook is called from inside a guard that swallows whatever it raises — a
+    reporting hook must not take the worker down — so a hook with the wrong
+    arity fails on every call and reports nothing, ever: the one place an
+    operator would learn the worker is limping stays empty. `Retention.on_error`
+    takes one argument, which is what makes a one-argument lambda an easy
+    mistake here. The signature is static, so say so once, at construction."""
+    if not callable(on_error):
+        raise TypeError(f"on_error must be callable, got {type(on_error).__name__}")
+    try:
+        signature = inspect.signature(on_error)
+    except (TypeError, ValueError):
+        return  # a builtin or C callable: nothing to inspect, so nothing to refuse
+    try:
+        signature.bind(None, {})
+    except TypeError:
+        raise TypeError(
+            "on_error is called as on_error(exc, info) — info being a dict with "
+            f"'phase' and, for a task, 'task_id' — but {on_error!r} has the "
+            f"signature {signature}"
+        ) from None
 
 
 def _timeout_envelope(name: str, max_run_ms: int) -> dict[str, Any]:
@@ -191,13 +242,14 @@ class _ClaimPlanner:
 
     def __init__(self, capacities: dict[str, int]):
         self._capacities = capacities
+        #: In service order: the source that has gone longest without a draw
+        #: comes first — see plan().
         self._sources: tuple[_ClaimSource, ...] = ()
-        #: The union of names the claim probe spans.
-        self.names: list[str] = []
+        #: The registrations those sources were built from. A copy, replaced
+        #: together with them, so a plan holds one consistent pair — see plan().
+        self._regs: dict[str, _Registration] = {}
         #: Calls holding units of each declared resource.
         self._in_flight: dict[str, int] = {}
-        #: Rotates which source is offered the free budget first — see plan().
-        self._cursor = 0
 
     def rebuild(self, handlers: dict[str, _Registration]) -> None:
         """Rebuild the sources from the registrations. Called from register(),
@@ -212,55 +264,168 @@ class _ClaimPlanner:
         if shared:
             sources.append(_ClaimSource(tuple(shared), 1))
         self._sources = tuple(sources)
-        self.names = list(handlers)
+        self._regs = dict(handlers)
 
     @property
     def empty(self) -> bool:
         return not self._sources
 
+    def open_names(self) -> list[str]:
+        """The names a claim could take a row for right now: every source's,
+        less those waiting on a resource that is at capacity.
+
+        This is what the claim probe is filtered by, so a worker whose only
+        queued work is behind a full resource reads "nothing to claim" from one
+        statement instead of opening a transaction to draw zero rows from it.
+        Empty when every source is waiting — the probe then answers for expired
+        leases alone, which keeps recovery on its poll cadence however long the
+        resource stays held."""
+        return [
+            name
+            for src in self._sources
+            if self._headroom(src, {}) != 0
+            for name in src.names
+        ]
+
     async def plan(
         self,
         free: int,
         claim: Callable[[list[str] | None, int], Awaitable[list[Task]]],
-        split: Callable[[list[Task]], list[tuple["_Registration | None", list[Task]]]],
+        heads: Callable[[list[str]], Awaitable[dict[str, int]]],
+        split: Callable[
+            [list[Task], "dict[str, _Registration]"],
+            list[tuple["_Registration | None", list[Task]]],
+        ],
     ) -> list[tuple[_ClaimSource, list[tuple["_Registration | None", list[Task]]]]]:
         """Draw up to `free` handler calls from one claim transaction.
 
-        Sources are served in rotating order — without rotating, the first source
-        would take every free slot and the rest would starve behind its backlog.
+        The source whose first due task has the highest priority draws first, so
+        priority means the same thing across names that draw separately as it
+        does inside one draw: a `query` at priority 10 is not made to take turns
+        with a backlog of `ingest` at 0 for the GPU they share. `heads` is the
+        one read that answers it, asked only when more than one source could
+        draw — with a single source there is no order to decide — and a source
+        it reports nothing due for is skipped rather than drawn empty.
+
+        While sources compete, a draw is **one call**, and the head of the
+        source that drew is read again before the next: a draw that took
+        everything it had room for would carry the tasks behind its head
+        along with it, and a `query` at 10 followed by a backlog at 0 would
+        take both GPU units from an `ingest` at 5. The last source left with
+        anything due has nobody to be compared with and takes the rest of
+        the budget in one draw.
+
+        Among sources at the same priority, least-recently-served goes first —
+        in a fixed order the first source would take every free slot and the
+        rest would starve behind its backlog. A source moves to the back only when a draw actually gave it
+        rows: one that was passed over, because its resource was full or nothing
+        of its was queued, keeps its place and is first in line when that
+        changes. Turning the order on every poll instead — which this used to do
+        — lets the polls that draw nothing decide whose turn it is, and with two
+        names on a capacity-1 resource they decide the same way every time: one
+        name is served until its backlog is gone and the other never runs.
+
         Each draw sizes itself from what the previous ones took, so a source with
         nothing queued costs nothing; that feedback is why this runs inside the
         claim transaction rather than dividing the budget up front. It must await
-        nothing but `claim` — the store holds the write lock while it runs.
+        nothing but `claim` and `heads` — the store holds the write lock while
+        it runs.
 
         `split` is the worker's `_deliveries`: rows become handler calls there, so
         spending the budget against its result is the only way the two cannot
-        disagree."""
-        cursor = self._cursor % len(self._sources)
-        order = self._sources[cursor:] + self._sources[:cursor]
-        self._cursor = (cursor + 1) % len(self._sources)
+        disagree. It is handed the registrations this plan began with: a draw is
+        sized by its source's batch and charged to its source's resource, and
+        rows split by a registration made since would be neither — a batch of
+        four re-registered without one becomes four calls on a resource that
+        had room for one."""
+        # The sources as they stood when this plan began. A handler registered
+        # while a claim below is in flight replaces them (see rebuild), and
+        # turning the order of the old ones into the new tuple would put a
+        # source back that no longer exists — its names drawn twice per poll,
+        # and without the resource they have since been given.
+        sources = self._sources
+        regs = self._regs
+        open_ = [src for src in sources if self._headroom(src, {}) != 0]
+        # One entry per draw, in the order they were made — which is the
+        # order the calls start in, so a source drawn twice does not have
+        # its second call start ahead of what was drawn between the two.
         drawn: list[tuple[_ClaimSource, list[tuple[_Registration | None, list[Task]]]]] = []
+        # The sources that drew, least recently served first: a source drawn
+        # again moves to the back again. Kept by first service instead, two
+        # sources sharing three slots would go A, B, A on every poll and
+        # leave A at the front each time — two calls in three, for as long
+        # as both have work.
+        served: list[_ClaimSource] = []
         left = free
         # Resource units this poll has already drawn. `_in_flight` only moves
         # when a call is dispatched, which happens after this whole plan returns
         # — so without a local tally two sources sharing a resource would each
         # see its full ceiling and together overshoot it.
         taken: dict[str, int] = {}
-        for src in order:
-            if left <= 0:
-                break
+
+        def quota_of(src: _ClaimSource) -> int:
             own = self._headroom(src, taken)
-            quota = left if own is None else min(own, left)
-            if quota <= 0:
-                continue
+            return left if own is None else min(own, left)
+
+        async def draw(src: _ClaimSource, quota: int) -> bool:
+            nonlocal left
             rows = await claim(list(src.names), src.batch * quota)
             if not rows:
-                continue
-            calls = split(rows)
+                return False
+            calls = split(rows, regs)
             drawn.append((src, calls))
+            if src in served:
+                served.remove(src)
+            served.append(src)
             left -= len(calls)
             if src.resource is not None:
                 taken[src.resource] = taken.get(src.resource, 0) + len(calls)
+            return True
+
+        if len(open_) == 1:
+            await draw(open_[0], quota_of(open_[0]))
+        elif len(open_) > 1:
+            # The priority of each source's first due row; absent when it has none.
+            top: dict[_ClaimSource, int] = {}
+
+            async def read(sources: list[_ClaimSource]) -> None:
+                head = await heads([name for src in sources for name in src.names])
+                for src in sources:
+                    best = max((head[n] for n in src.names if n in head), default=None)
+                    if best is None:
+                        top.pop(src, None)
+                    else:
+                        top[src] = best
+
+            await read(open_)
+            # Least recently served first, and kept that way: a source that
+            # draws goes to the back, so sources at one priority take turns
+            # here too.
+            line = [src for src in open_ if src in top]
+            while left > 0:
+                nxt: _ClaimSource | None = None
+                for src in line:
+                    if quota_of(src) <= 0:
+                        continue
+                    if nxt is None or top[src] > top[nxt]:
+                        nxt = src
+                if nxt is None:
+                    break
+                src = nxt
+                line = [other for other in line if other is not src]
+                contested = any(quota_of(other) > 0 for other in line)
+                # Nothing came back: another worker took its rows since the read.
+                if not await draw(src, 1 if contested else quota_of(src)):
+                    continue
+                if left <= 0 or not contested:
+                    continue
+                await read([src])
+                if src in top:
+                    line.append(src)
+        if served and self._sources is sources:
+            self._sources = (
+                tuple(s for s in self._sources if s not in served) + tuple(served)
+            )
         return drawn
 
     def _headroom(self, src: _ClaimSource, taken: dict[str, int]) -> int | None:
@@ -303,6 +468,13 @@ class Worker:
         concurrency: int = 1,
         lease_ms: int = 30_000,
         poll_interval_ms: int = 500,
+        # How often the worker reports itself as running, with the queues it
+        # claims from and the names it handles — what CairnQ.list_workers /
+        # has_worker read, and what lets a timed-out wait say whether anyone was
+        # there to run the task. A report stands for three intervals, so that is
+        # also how long a worker that died keeps being listed. 0 turns reporting
+        # off: the worker runs tasks all the same and is simply not listed.
+        presence_interval_ms: int = DEFAULT_PRESENCE_INTERVAL_MS,
         retry_backoff_ms: int = DEFAULT_RETRY_BACKOFF_MS,
         retry_backoff_max_ms: int = DEFAULT_RETRY_BACKOFF_MAX_MS,
         max_run_ms: int | None = None,
@@ -331,6 +503,9 @@ class Worker:
         # lease/3 gives two beats of slack; the floor only matters for sub-150ms leases.
         self._hb_interval = max(50, lease_ms // 3)
         self._poll = poll_interval_ms
+        if presence_interval_ms < 0:
+            raise ValueError(f"presence_interval_ms must be >= 0, got {presence_interval_ms}")
+        self._presence_interval_ms = presence_interval_ms
         self._retry_backoff_ms = retry_backoff_ms
         self._retry_backoff_max_ms = retry_backoff_max_ms
         # Wall-clock ceiling for one attempt. The heartbeat renews the lease for
@@ -348,7 +523,11 @@ class Worker:
         # write that failed while finalizing a task. Without it these are silent:
         # the run loop carries on either way, so this is the only place an
         # operator learns a worker is limping.
+        if on_error is not None:
+            _check_on_error(on_error)
         self._on_error = on_error
+        # Whether a raising hook has been logged yet — see _report.
+        self._hook_failure_logged = False
         # name -> registration; the payload-arity decision and the batch size are
         # settled here at registration so the worker hot path never re-inspects
         # signatures.
@@ -519,9 +698,22 @@ class Worker:
     def _report(self, exc: BaseException, **info: Any) -> None:
         if self._on_error is None:
             return
-        with contextlib.suppress(BaseException):
-            # A reporting hook must never take the worker down with it.
+        try:
             self._on_error(exc, info)
+        except BaseException:  # noqa: BLE001 - a hook must never take the worker down
+            # But not silently: a hook that raises reports nothing, and the
+            # error it was handed is lost with it. Logged once per worker — a
+            # broken hook fails the same way on every call, and a claim failing
+            # in a loop would otherwise write this four times a second.
+            if not self._hook_failure_logged:
+                self._hook_failure_logged = True
+                _log.exception(
+                    "cairnq worker: on_error raised while reporting %r (%s); the "
+                    "report was lost, and further failures of this hook will "
+                    "not be logged",
+                    exc,
+                    info,
+                )
 
     # ----------------------------------------------------------------- run loop
     async def run(self, *, concurrency: int | None = None) -> None:
@@ -530,6 +722,19 @@ class Worker:
         # loop would await asyncio.wait(set()), which raises.
         concurrency = max(1, concurrency or self._concurrency)
         await self._store.connect()
+        # Reported before the first claim, so a worker that is claiming is listed.
+        # A failed report goes to on_error as phase "presence": the next one
+        # retries, and no task depends on it.
+        presence = await start_presence(
+            self._store,
+            self._presence_interval_ms,
+            lambda: {
+                "worker_id": self._worker_id,
+                "queues": self._queues,
+                "names": list(self._handlers),
+            },
+            lambda exc: self._report(exc, phase="presence"),
+        )
         # The calls in flight — `concurrency` counts these, so the set's size is
         # the budget. How many tasks they carry is the batch sizes' business.
         running: set[asyncio.Task] = set()
@@ -555,10 +760,14 @@ class Worker:
                         # Only what this worker can run. Queues do not partition
                         # work by task name, so another worker's tasks would
                         # otherwise be claimed here and failed for want of a
-                        # handler.
-                        names=self._planner.names,
-                        plan=lambda claim, free=free: self._planner.plan(
-                            free, claim, self._deliveries
+                        # handler. And of those, only what it can run *now*:
+                        # work behind a resource at capacity is not claimable
+                        # by this worker, so it must not be what opens the
+                        # transaction. Read after _freed is cleared, so a
+                        # release landing from here on is not missed.
+                        names=self._planner.open_names(),
+                        plan=lambda claim, heads, free=free: self._planner.plan(
+                            free, claim, heads, self._deliveries
                         ),
                     )
                 except Exception as exc:
@@ -597,12 +806,29 @@ class Worker:
                         fut = asyncio.create_task(coro)
                         running.add(fut)
                         fut.add_done_callback(settled)
+            # Out of the loop means out of the claiming business: the worker
+            # stops being listed now, not once the calls it already has are done.
+            if presence is not None:
+                await presence.stop()
+        except Exception:
+            # Failed, so the stop above was never reached — but a run that
+            # failed can still write: it is delisted as on a clean stop.
+            if presence is not None:
+                await presence.stop()
+            raise
+        except BaseException:
+            # Cancelled, so the stop above was never reached (or was cut
+            # short), and a run being cancelled cannot be made to wait on the
+            # store: the reports end with the run, and the row lapses.
+            if presence is not None:
+                presence.end()
+            raise
         finally:
             if running:
                 await asyncio.gather(*running, return_exceptions=True)
 
     def _deliveries(
-        self, claimed: list[Task]
+        self, claimed: list[Task], regs: dict[str, _Registration]
     ) -> list[tuple[_Registration | None, list[Task]]]:
         """Split one claim into handler calls, each with the registration to run it.
 
@@ -615,14 +841,15 @@ class Worker:
 
         The registration rides along because this is where it was resolved;
         looking it up again at the call site would put "is this name batched" in
-        two places.
+        two places. It is resolved against the registrations the claim was
+        planned with, not the ones standing now — see `_ClaimPlanner.plan`.
         """
         by_name: dict[str, list[Task]] = defaultdict(list)
         for task in claimed:
             by_name[task.name].append(task)
         out: list[tuple[_Registration | None, list[Task]]] = []
         for name, group in by_name.items():
-            reg = self._handlers.get(name)
+            reg = regs.get(name)
             size = (reg.batch if reg else None) or 1
             out.extend((reg, group[i : i + size]) for i in range(0, len(group), size))
         return out
@@ -694,11 +921,24 @@ class Worker:
             try:
                 result = await self._attempt(lambda: _call(reg.fn, reg.is_async, *args), ctxs)
             except Exception as exc:
-                outcome = self._outcome_of(exc, tasks[0].name)
-                if outcome is not None:
-                    await self._settle_each(
-                        ctxs, lambda c: self._safe_fail(c, outcome[0], retryable=outcome[1])
-                    )
+                envelope, retryable = self._outcome_of(exc, tasks[0].name)
+                # A LostLease is about one task: the one whose write was
+                # refused, whose context is flagged by now. Recording anything
+                # more for that task would be refused too, so it is left alone
+                # — and it is the only one. The rest of a batch are not known
+                # to have lost theirs and are failed like the leftovers of any
+                # other raised error (a write the store refuses in turn for
+                # one that has); leaving them as well, which this used to do, parked
+                # every one of them until its lease expired, with an attempt
+                # spent and nothing recorded as to why.
+                left = (
+                    [c for c in ctxs if not c.lost_lease]
+                    if isinstance(exc, LostLease)
+                    else ctxs
+                )
+                await self._settle_each(
+                    left, lambda c: self._safe_fail(c, envelope, retryable=retryable)
+                )
                 return
             # A batch handler's return maps task id -> result; a single-task
             # handler's return *is* the result. Anything else a batch returns is
@@ -720,24 +960,19 @@ class Worker:
 
     def _outcome_of(
         self, exc: BaseException, name: str
-    ) -> tuple[dict[str, Any], bool] | None:
-        """How an attempt that ended badly is recorded: (envelope, retryable), or
-        None when there is nothing to record.
+    ) -> tuple[dict[str, Any], bool]:
+        """How an attempt that ended badly is recorded: (envelope, retryable).
 
         One classifier for both delivery modes, so a handler error cannot mean
-        different things depending on how its task happened to be delivered. That
-        includes `LostLease`, which is not an outcome at all: it means a write
-        through this context was already rejected, so recording anything more
-        would be rejected too. Both modes then leave the task alone — the
-        single-task one has nothing else to do, and a batch lets its remaining
-        tasks fall to lease expiry and redelivery rather than stamping them with
-        a failure the handler never reported."""
-        if isinstance(exc, LostLease):
-            return None
+        different things depending on how its task happened to be delivered. A
+        `LostLease` is classified like any other error; which tasks it is
+        recorded *for* is the caller's decision — see `_run_call`."""
         if isinstance(exc, _AttemptTimeout):
             # Retryable, so backoff / max_attempts / cancel-wins all apply
             # exactly as for a raised exception.
             return _timeout_envelope(name, self._max_run_ms), True
+        if isinstance(exc, _HandlerCancelled):
+            return _cancelled_envelope(name), True
         # Everything else is what a handler could equally have passed to
         # ctx.fail(), so it goes through the same normalizer — a TaskError keeps
         # its own retryability, anything else is retryable.
@@ -764,7 +999,10 @@ class Worker:
             # complete (not succeed): finalizes as canceled if a cancel was
             # requested while the handler ran, else succeeded.
             await self._store.complete(
-                task_id=ctx.task_id, worker_id=self._worker_id, result=result
+                task_id=ctx.task_id,
+                worker_id=self._worker_id,
+                attempt=ctx.attempt,
+                result=result,
             )
             ctx._mark_settled()
         except LostLease:
@@ -817,11 +1055,35 @@ class Worker:
         TaskContext._owned), then the handler task is cancelled and left to die at
         its next await. The caller records the handler_timeout failure; lease
         recovery is NOT involved, so redelivery is immediate."""
-        if self._max_run_ms is None:
-            return await invoke()
+        # A task of its own even without a ceiling, because that is what tells
+        # the two cancellations apart: the handler ending in a CancelledError of
+        # its own making leaves `runner` cancelled and this coroutine untouched,
+        # while the worker's own task being cancelled raises here and leaves
+        # `runner` to be told. Awaiting the handler inline cannot distinguish
+        # them, and `Task.cancelling()` — which could — is 3.11+.
         runner = asyncio.create_task(invoke())
-        done, _ = await asyncio.wait({runner}, timeout=self._max_run_ms / 1000)
+        timeout = None if self._max_run_ms is None else self._max_run_ms / 1000
+        try:
+            done, _ = await asyncio.wait({runner}, timeout=timeout)
+        except asyncio.CancelledError:
+            # This call is being torn down from outside (the loop is closing).
+            # Pass it on to the handler, as an inline await would have — and,
+            # as an inline await would have, do not return before the handler
+            # has unwound: whoever cancelled the worker closes the store next,
+            # and the handler's own cleanup may still be writing through it.
+            # Bounded like the attempt itself, and a second cancellation ends
+            # the wait at once.
+            runner.cancel()
+            runner.add_done_callback(_consume_result)
+            await asyncio.wait({runner}, timeout=timeout)
+            raise
         if done:
+            if runner.cancelled():
+                try:
+                    runner.result()
+                except asyncio.CancelledError as cancelled:
+                    # Chained, so the traceback says where it was raised.
+                    raise _HandlerCancelled from cancelled
             return runner.result()  # or re-raises what the handler raised
         for ctx in ctxs:
             ctx._mark_lease_lost()
@@ -853,6 +1115,7 @@ class Worker:
                 try:
                     renewed = await self._store.heartbeat_batch(
                         task_ids=[c.task_id for c in live],
+                        attempts=[c.attempt for c in live],
                         worker_id=self._worker_id,
                         lease_ms=self._lease_ms,
                     )
@@ -876,6 +1139,7 @@ class Worker:
             await self._store.fail(
                 task_id=ctx.task_id,
                 worker_id=self._worker_id,
+                attempt=ctx.attempt,
                 error=envelope,
                 retryable=retryable,
                 delay_ms=fail_delay_ms(

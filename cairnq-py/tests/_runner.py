@@ -95,6 +95,7 @@ class Runner:
                 max_attempts=a.get("max_attempts", 3), priority=a.get("priority", 0),
                 metadata=a.get("metadata"),
                 delay_ms=a.get("run_at_delay_ms", 0),
+                expires_in_ms=a.get("expires_in_ms"),
             )
             # correlation_id is a store-level submit field: the public client
             # submit no longer carries the parent/root/correlation trio, which
@@ -117,9 +118,9 @@ class Runner:
         if op == "list":
             return await c.list(**a)
         if op == "cancel":
-            return await c.cancel(a["id"])
+            return await c.cancel(a["id"], if_queued=a.get("if_queued", False))
         if op == "cancel_by_key":
-            return await c.cancel_by_key(a["key"])
+            return await c.cancel_by_key(a["key"], if_queued=a.get("if_queued", False))
         if op == "retry":
             return await c.retry(a["id"], reset_attempt=a.get("reset_attempt", False))
         if op == "retry_by_key":
@@ -133,12 +134,14 @@ class Runner:
             )
         if op == "heartbeat":
             return await s.heartbeat(
-                task_id=a["id"], worker_id=a["worker_id"], lease_ms=a.get("lease_ms", 30_000)
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"),
+                lease_ms=a.get("lease_ms", 30_000),
             )
         if op == "heartbeat_batch":
             ids = a["ids"]
             renewed = await s.heartbeat_batch(
-                task_ids=ids, worker_id=a["worker_id"], lease_ms=a.get("lease_ms", 30_000)
+                task_ids=ids, worker_id=a["worker_id"], attempts=a.get("attempts"),
+                lease_ms=a.get("lease_ms", 30_000),
             )
             # The statement answers with a mapping, which scenarios cannot index
             # by a saved id. Flatten it to the rows that came back, in the order
@@ -148,16 +151,22 @@ class Runner:
             return [{"id": i, "cancel_requested": renewed[i]} for i in ids if i in renewed]
         if op == "progress":
             return await s.progress(
-                task_id=a["id"], worker_id=a["worker_id"],
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"),
                 progress=a.get("progress"), message=a.get("message"),
             )
         if op == "succeed":
-            return await s.succeed(task_id=a["id"], worker_id=a["worker_id"], result=a.get("result"))
+            return await s.succeed(
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"),
+                result=a.get("result"),
+            )
         if op == "complete":
-            return await s.complete(task_id=a["id"], worker_id=a["worker_id"], result=a.get("result"))
+            return await s.complete(
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"),
+                result=a.get("result"),
+            )
         if op == "fail":
             return await s.fail(
-                task_id=a["id"], worker_id=a["worker_id"], error=a["error"],
+                task_id=a["id"], worker_id=a["worker_id"], attempt=a.get("attempt"), error=a["error"],
                 retryable=a.get("retryable", True), delay_ms=a.get("delay_ms", 0),
             )
         if op == "purge":
@@ -172,6 +181,17 @@ class Runner:
             return await c.stats(a.get("queue"))
         if op == "queue_depth":
             return await c.queue_depth(a["queue"], a["max_depth"])
+        if op == "worker_beat":
+            return await s.worker_beat(
+                worker_id=a["worker_id"], queues=a["queues"], names=a["names"],
+                ttl_ms=a["ttl_ms"],
+            )
+        if op == "worker_gone":
+            return await s.worker_gone(a.get("worker_id"))
+        if op == "list_workers":
+            return await c.list_workers()
+        if op == "has_worker":
+            return await c.has_worker(a["name"], queue=a.get("queue"))
         if op == "sleep":
             await asyncio.sleep(a["ms"] / 1000)
             return None

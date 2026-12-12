@@ -41,7 +41,7 @@ async def test_conformance_postgres(scenario_path):
         # Scenarios assume an empty store; a real database is shared across them.
         admin = await asyncpg.connect(PG_DSN)
         try:
-            await admin.execute("truncate cairnq_tasks, cairnq_task_keys")
+            await admin.execute("truncate cairnq_tasks, cairnq_task_keys, cairnq_workers")
         finally:
             await admin.close()
         await Runner(client).run(data["steps"])

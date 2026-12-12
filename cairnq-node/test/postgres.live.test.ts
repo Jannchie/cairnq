@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import pg from "pg";
 
 import { CairnQ, LostLease, PostgresStore, SchemaMismatch, Worker } from "../src/index.js";
+import { createPoolExecutor } from "../src/store/pg-pool.js";
 import { allTerminal, sleep, waitFor } from "./helpers.js";
 
 // Live Postgres smoke. Skipped unless CAIRNQ_TEST_PG_DSN is set — CI provides a
@@ -34,12 +35,22 @@ suite("postgres live", () => {
     client = CairnQ.postgres(LIVE_DSN);
     await client.connect(); // applies migrations (idempotent)
     admin = new pg.Pool({ connectionString: LIVE_DSN });
-    await admin.query("truncate cairnq_tasks, cairnq_task_keys");
+    await admin.query("truncate cairnq_tasks, cairnq_task_keys, cairnq_workers");
   });
 
   afterEach(async () => {
     await admin.end();
     await client.close();
+  });
+
+  it("indexes the key table's foreign key", async () => {
+    // Migration 0011. Postgres does not index the referencing side of a foreign
+    // key, so the cascade behind every purged task read the whole key table.
+    const { rows } = await admin.query(
+      "select indexname from pg_indexes " +
+        "where schemaname = current_schema() and tablename = 'cairnq_task_keys'",
+    );
+    expect(rows.map((r) => r.indexname)).toContain("cairnq_task_keys_task_idx");
   });
 
   it("round-trips a null/nested/unicode payload and jsonb result", async () => {
@@ -139,6 +150,42 @@ suite("postgres live", () => {
     ).rejects.toBeInstanceOf(LostLease);
   });
 
+  // The wait loop spends part of every beat reading the status rather than
+  // waiting. A task that finishes during that round trip has sent its one
+  // notification before the loop gets round to listening, and the loop used to
+  // sleep a whole interval on a task that was already done. The stub finishes
+  // the task inside a probe and hands back the stale answer, which is that
+  // race with the timing pinned. By id that is the first probe. By key it is
+  // the second: the first only tells the wait which task to watch, and is
+  // repeated in any case, so a completion inside it would prove nothing about
+  // the watch.
+  for (const mode of ["id", "key"] as const) {
+    it(`keeps a completion that lands while wait is reading the status (by ${mode})`, async () => {
+      const store = client.store;
+      const t = await client.submit("job", {}, { key: "k" });
+      await store.claim({ queues: ["default"], workerId: "w1", leaseMs: 5000 });
+      void store.taskDoneWake(t.id, 0); // starts the LISTEN connection
+      await waitFor(() => (store as unknown as { listener: unknown }).listener != null);
+
+      const probe = mode === "id" ? "getStatus" : "getStatusByKey";
+      const realProbe = store[probe].bind(store);
+      let probes = 0;
+      store[probe] = async (subject: string) => {
+        const ref = await realProbe(subject);
+        if (++probes === (mode === "id" ? 1 : 2)) {
+          await store.complete({ taskId: t.id, workerId: "w1", result: { ok: true } });
+          await sleep(200); // the notification arrives; nobody is waiting on it
+        }
+        return ref;
+      };
+      const opts = { timeoutMs: 10_000, pollMs: 4_000, maxPollMs: 4_000 };
+      const t0 = Date.now();
+      const done = await (mode === "id" ? client.wait(t.id, opts) : client.waitByKey("k", opts));
+      expect(done.status).toBe("succeeded");
+      expect(Date.now() - t0).toBeLessThan(2_000);
+    }, 15_000);
+  }
+
   it("wakes the worker and the waiter by NOTIFY, beating the poll floor", async () => {
     // Poll intervals are set far above the assertion, so finishing in time is
     // only possible if LISTEN/NOTIFY cut both sleeps short: the worker's idle
@@ -158,6 +205,67 @@ suite("postgres live", () => {
       expect(Date.now() - t0).toBeLessThan(3_000);
     } finally {
       await store.close();
+    }
+  }, 15_000);
+
+  it("survives an idle connection being terminated, and reports it", async () => {
+    // A Postgres restart or a failover kills connections the pool is holding
+    // idle. `pg.Pool` emits `error` for each, and an `error` event with no
+    // listener is thrown: the process died for a connection it was not using.
+    // The pool is created inside cairnq, so no caller could add the listener.
+    const errors: { err: unknown; phase: string }[] = [];
+    // Named, so the test can terminate the worker's connections and no one
+    // else's: killing the test client's as well races its next statement
+    // against its own pool noticing the loss.
+    const workerDsn = new URL(LIVE_DSN);
+    workerDsn.searchParams.set("application_name", "cairnq_idle_loss");
+    const worker = Worker.postgres(workerDsn.toString(), {
+      // A slow poll, so that the connections are idle when they are killed:
+      // one caught inside a claim reports as phase `claim` instead, which is
+      // not the case this test is about. The notification still wakes it.
+      pollIntervalMs: 2_000,
+      onError: (err, info) => errors.push({ err, phase: info.phase }),
+    });
+    worker.task("ping", () => ({ pong: true }));
+    const result = await worker.background(async () => {
+      expect(await client.call("ping", {}, { timeoutMs: 8_000 })).toEqual({ pong: true });
+      // The worker's idle pooled connections and its LISTEN connection.
+      await admin.query(
+        "select pg_terminate_backend(pid) from pg_stat_activity " +
+          "where datname = current_database() and application_name = 'cairnq_idle_loss'",
+      );
+      await waitFor(() => errors.some((e) => e.phase === "connection"), 5_000);
+      // The pool replaces what it lost: the same worker still does work.
+      return client.call("ping", {}, { timeoutMs: 8_000 });
+    });
+
+    expect(result).toEqual({ pong: true });
+    expect(errors.some((e) => e.phase === "connection")).toBe(true);
+  }, 30_000);
+
+  it("survives a connection lost between two statements of a transaction", async () => {
+    // A client that is checked out has no `error` listener from the pool.
+    // Losing it while the transaction is between statements used to be an
+    // unhandled `error` event — a crash — instead of a failed transaction.
+    const dsn = new URL(LIVE_DSN);
+    dsn.searchParams.set("application_name", "cairnq_tx_loss");
+    const executor = await createPoolExecutor(dsn.toString());
+    try {
+      await expect(
+        executor.tx(async (s) => {
+          await s.query("select 1", []);
+          await admin.query(
+            "select pg_terminate_backend(pid) from pg_stat_activity " +
+              "where datname = current_database() and application_name = 'cairnq_tx_loss'",
+          );
+          await sleep(300); // the loss arrives while nothing is in flight
+          return s.query("select 1", []);
+        }),
+      ).rejects.toThrow();
+      // The pool replaces what it lost.
+      expect(await executor.query("select 1 as one", [])).toEqual([{ one: 1 }]);
+    } finally {
+      await executor.close();
     }
   }, 15_000);
 

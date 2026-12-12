@@ -9,11 +9,11 @@ import asyncio
 
 import pytest
 
-from cairnq import CairnQ, QueueFull, Worker
+from cairnq import AlreadyExists, CairnQ, QueueFull, Worker
 from cairnq.backpressure import QueueDepthGate
 from cairnq.store.sqlite import SQLiteStore
 
-from .helpers import wait_for
+from .helpers import succeed_next, wait_for
 
 
 # ------------------------------------------------------------------ queue_depth
@@ -78,6 +78,100 @@ async def test_raises_queue_full_on_timeout_and_enqueues_nothing(client, db_path
             await gated.submit("job", {"i": 1})
         # The whole point of raising: the backlog did not grow past the limit.
         assert await client.queue_depth("default", 10) == 9
+    finally:
+        await gated.close()
+
+
+# A keyed submit that adds no row adds no depth, so a full queue has nothing to
+# push back on: it used to wait out max_queue_wait_ms and raise QueueFull about a
+# task that already existed.
+async def test_returns_the_task_under_a_key_without_waiting_on_a_full_queue(db_path):
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        first = await gated.submit("job", {"i": 0}, key="k")
+        again = await gated.submit("job", {"i": 1}, key="k")
+        assert again.id == first.id
+        cached = await gated.submit("job", {"i": 2}, key="k", conflict="reuse-succeeded")
+        assert cached.id == first.id
+    finally:
+        await gated.close()
+
+
+async def test_a_rejected_key_raises_already_exists_on_a_full_queue(db_path):
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        await gated.submit("job", {"i": 0}, key="k")
+        with pytest.raises(AlreadyExists):
+            await gated.submit("job", {"i": 1}, key="k", conflict="reject")
+    finally:
+        await gated.close()
+
+
+async def test_a_keyed_submit_that_inserts_a_row_is_still_gated(client, db_path):
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        first = await gated.submit("job", {"i": 0}, key="k")
+        # A new key and a replacement both add a row.
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {"i": 1}, key="other")
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {"i": 2}, key="k", conflict="replace")
+        assert (await client.get_by_key("k")).id == first.id
+        assert await client.queue_depth("default", 10) == 9
+    finally:
+        await gated.close()
+
+
+async def test_a_key_whose_running_task_has_a_cancel_pending_is_gated(client, db_path):
+    """Such a task is not handed back — it is already lost — so the submit
+    inserts, and an insert waits. Read from the status alone it looked like work
+    in flight, and the new row went past a full queue unchecked."""
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        doomed = await gated.submit("job", {}, key="k")
+        await client.store.claim(queues=["default"], worker_id="w1", lease_ms=5_000)
+        await client.cancel(doomed.id)
+        await gated.submit("job", {})  # the queue is full again
+
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {}, key="k")
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {}, key="k", conflict="reuse-succeeded")
+        assert (await client.get_by_key("k")).id == doomed.id
+    finally:
+        await gated.close()
+
+
+async def test_a_key_whose_task_is_finished_is_gated_unless_its_result_is_reused(
+    client, db_path
+):
+    """What skips the gate is the submit adding no row, not the key existing.
+    Under a finished task `reuse` inserts, and so does `reuse-succeeded` when
+    the task failed — both wait like any other insert. Only a succeeded task
+    read as a cached result comes back from a full queue at once."""
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        done = await gated.submit("job", {}, key="done")
+        await succeed_next(client)
+        failed = await gated.submit("job", {}, key="failed")
+        await client.store.claim(queues=["default"], worker_id="w1", lease_ms=5_000)
+        await client.store.fail(
+            task_id=failed.id, worker_id="w1", error={"code": "boom"}, retryable=False
+        )
+        await gated.submit("job", {})  # the queue is full again
+
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {}, key="done")
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {}, key="failed", conflict="reuse-succeeded")
+        cached = await gated.submit("job", {}, key="done", conflict="reuse-succeeded")
+        assert cached.id == done.id
+        assert cached.status == "succeeded"
     finally:
         await gated.close()
 
