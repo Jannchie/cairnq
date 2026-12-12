@@ -125,6 +125,27 @@ async def test_a_keyed_submit_that_inserts_a_row_is_still_gated(client, db_path)
         await gated.close()
 
 
+async def test_a_key_whose_running_task_has_a_cancel_pending_is_gated(client, db_path):
+    """Such a task is not handed back — it is already lost — so the submit
+    inserts, and an insert waits. Read from the status alone it looked like work
+    in flight, and the new row went past a full queue unchecked."""
+    gated = CairnQ.sqlite(db_path, max_queue_depth=1, max_queue_wait_ms=120)
+    await gated.connect()
+    try:
+        doomed = await gated.submit("job", {}, key="k")
+        await client.store.claim(queues=["default"], worker_id="w1", lease_ms=5_000)
+        await client.cancel(doomed.id)
+        await gated.submit("job", {})  # the queue is full again
+
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {}, key="k")
+        with pytest.raises(QueueFull):
+            await gated.submit("job", {}, key="k", conflict="reuse-succeeded")
+        assert (await client.get_by_key("k")).id == doomed.id
+    finally:
+        await gated.close()
+
+
 async def test_a_key_whose_task_is_finished_is_gated_unless_its_result_is_reused(
     client, db_path
 ):

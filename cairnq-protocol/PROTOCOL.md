@@ -457,7 +457,10 @@ than by these paragraphs (`test_query_plans.py`).
 `get_status` / `get_status_by_key` are the **status-only probes** behind the wait
 loop: `id` and `status` alone, because a waiting caller asks nothing but "is it
 finished yet" and re-reading the whole row would drag the payload back — and
-re-parse it — on every poll beat for the life of the wait.
+re-parse it — on every poll beat for the life of the wait. (`get_status_by_key`
+also returns `cancel_requested_at_ms`, for the depth gate of a keyed submit: a
+running task with a cancel request is not reused, so that submit inserts and
+has to wait like any other insert.)
 
 `wait` and `call` are **SDK-orchestrated polling** over those probes: the interval
 starts at 100ms and grows 1.5× to a 500ms ceiling (the caller may move both ends;

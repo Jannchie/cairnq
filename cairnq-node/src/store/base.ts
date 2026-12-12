@@ -587,7 +587,9 @@ export abstract class TaskStore {
    * under the key, `reject` raises — and making those wait out a full queue
    * charges a caller for depth it does not add: a de-duplicated resubmit would
    * block for `maxQueueWaitMs` and then raise QueueFull about a row it was never
-   * going to insert. So the key is looked up first, with the status-only read.
+   * going to insert. So the key is looked up first, with the status-only read
+   * — which carries the cancel request too, as a running task that has one is
+   * not handed back and the submit inserts after all.
    *
    * It is a hint, not the decision: the transaction in `submit` re-reads under
    * the key's lock and has the last word. If the task under the key finishes or
@@ -597,9 +599,10 @@ export abstract class TaskStore {
   private async gatedInsert(queue: string, key: string | null, conflict: Conflict): Promise<boolean> {
     if (this.gate?.limitFor(queue) == null) return false;
     if (key === null || conflict === "replace") return true;
-    const current = await this.getStatusByKey(key);
-    if (current === null) return true;
-    return conflict !== "reject" && !reusable(conflict, current.status);
+    const current = (await this.fetch("get_status_by_key", { key }))[0];
+    if (!current) return true;
+    const doomed = current.cancel_requested_at_ms != null;
+    return conflict !== "reject" && !reusable(conflict, current.status as TaskStatus, doomed);
   }
 
   async get(taskId: string): Promise<Task | null> {

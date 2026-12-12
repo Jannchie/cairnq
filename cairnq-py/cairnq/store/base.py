@@ -475,7 +475,8 @@ class TaskStore(ABC):
         charges a caller for depth it does not add: a de-duplicated resubmit
         would block for `max_queue_wait_ms` and then raise QueueFull about a row
         it was never going to insert. So the key is looked up first, with the
-        status-only read.
+        status-only read — which carries the cancel request too, as a running
+        task that has one is not handed back and the submit inserts after all.
 
         It is a hint, not the decision: the transaction in `submit` re-reads
         under the key's lock and has the last word. If the task under the key
@@ -485,10 +486,11 @@ class TaskStore(ABC):
             return False
         if key is None or conflict == "replace":
             return True
-        current = await self.get_status_by_key(key)
-        if current is None:
+        rows = await self._fetch("get_status_by_key", {"key": key})
+        if not rows:
             return True
-        return conflict != "reject" and not _reusable(conflict, current.status)
+        doomed = rows[0]["cancel_requested_at_ms"] is not None
+        return conflict != "reject" and not _reusable(conflict, rows[0]["status"], doomed)
 
     async def get(self, task_id: str) -> Task | None:
         return self._one(await self._fetch("get", {"id": task_id}))
