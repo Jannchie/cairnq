@@ -178,9 +178,37 @@ A worker **leases** a task rather than popping it:
   exists for.
 - `heartbeat` extends `lease_until_ms`. All worker writes
   (`heartbeat/progress/succeed/complete/fail`) are **ownership-checked**:
-  `status='running' AND worker_id=:worker_id AND lease_until_ms > :now_ms`.
-  Zero rows updated ⇒ the lease was lost (expired and reclaimed by another
-  worker) ⇒ the SDK raises `LostLease`.
+  `status='running' AND worker_id=:worker_id AND attempt=:attempt`.
+  Zero rows updated ⇒ this attempt no longer holds the task (it was recovered,
+  and possibly claimed again) ⇒ the SDK raises `LostLease`.
+- **Ownership is the attempt, not the lease's clock.** `lease_until_ms` decides
+  one thing: when `recover_leases` may take a task back. It is not part of the
+  ownership check, so a lease that ran out and that nobody has recovered is still
+  its attempt's: a handler that finished late keeps its result, and a late
+  heartbeat gives the lease a future again, instead of finished work being
+  discarded and run a second time. What ends an attempt's ownership is always a
+  change the triple can see — recovery and a retryable `fail` leave `running`,
+  and the next `claim` increments `attempt`. `attempt` is the part `worker_id`
+  cannot supply: the same worker can lose a task and claim it again, and a
+  handler left over from the first attempt would otherwise pass the check
+  against the second.
+
+  One case the attempt does not tell apart: `retry` with `reset_attempt` starts
+  the count over, so attempt numbers are used a second time. A handler left
+  over from an attempt before the reset passes the check against the attempt
+  of the same number after it, if the same worker claims the task again while
+  that handler is still running and its context has not been flagged — the
+  task ended without it (recovered and failed for good, or canceled), was
+  reset by hand and claimed again, all before that worker's next heartbeat,
+  which is what flags the old context. The lease clock did not close that
+  window either. A caller that resets attempts on tasks whose handlers may
+  still be alive should wait one heartbeat interval of that worker first — a
+  third of its lease.
+- **`:attempt` may be `NULL`, and then the check is `(running, worker_id)`
+  alone.** That is for a caller that holds a task id and a worker id and nothing
+  else — a test, an operator's script. An SDK's worker and task context MUST
+  bind the attempt they claimed; without it a write cannot be told from one made
+  by a later attempt under the same `worker_id`.
 - **`lease_until_ms is not null` if and only if `status = 'running'`.** A lease
   names who is running a task right now, so every exit from `running` clears it —
   `succeed`, `complete` whichever way cancel resolves, all three `fail` branches,
@@ -193,9 +221,12 @@ A worker **leases** a task rather than popping it:
   worker discards the outcome) and exposes the loss on the context —
   `ctx.lostLease` / `ctx.signal` (TS), `ctx.lost_lease` / `ctx.lease_lost`
   (Python). A handler doing real side effects should check it, because the same
-  task is now running elsewhere. Once flagged, the SDK also short-circuits
-  further owned writes locally, without touching the store — necessary, not an
-  optimization: after an abandoned attempt the same worker may re-claim the task
+  task may now be running again — on another worker, or on this one. Once
+  flagged, the SDK also short-circuits further owned writes locally, without
+  touching the store: an attempt the SDK abandoned by itself (`max_run_ms`
+  below) is still the running attempt in the store until the worker's `fail`
+  lands, so only the SDK can refuse its writes. The `attempt` in the ownership
+  check covers what follows: the same worker may re-claim the task
   under the same `worker_id`, and a leftover handler's write would otherwise
   pass the ownership check against the *new* attempt.
 - **A hung handler is bounded by an SDK-side ceiling, not by the protocol.** The
@@ -211,7 +242,12 @@ A worker **leases** a task rather than popping it:
   beat actually runs, for one task or many. It is **not** ownership-checked in
   the all-or-nothing sense the singular writes are: ownership is per row, so the
   statement returns the rows this worker still holds and the caller reads the
-  loss off the *absences* rather than off an error. A worker holding 256 leases
+  loss off the *absences* rather than off an error. `:attempts` runs parallel to
+  `:ids` and each row is checked against the attempt named for it, since one
+  worker can hold tasks on different attempts; `NULL` for the whole list checks
+  `(running, worker_id)` alone, as `:attempt` does. Bind every attempt or none:
+  a `NULL` for a single row is not defined, and the dialects differ on it
+  (Postgres leaves that row unchecked, SQLite does not renew it). A worker holding 256 leases
   would otherwise write 256 rows every heartbeat interval — on SQLite, 256 turns
   of the single write lock for work nobody is waiting on. It returns only `id`
   and `cancel_requested_at_ms`, not whole rows: per-task cancellation still rides

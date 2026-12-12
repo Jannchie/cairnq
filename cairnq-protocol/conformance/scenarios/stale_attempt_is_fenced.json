@@ -1,0 +1,25 @@
+{
+  "name": "stale_attempt_is_fenced",
+  "description": "A worker id does not tell two attempts apart: the same worker can lose a task to lease expiry and claim it again. Every owned write names the attempt it belongs to, and one that names an attempt the task has moved past is refused with LostLease (heartbeat_batch: the row is absent) even though the status and the worker id still match — so a handler left over from the first attempt cannot finish, fail, report on or renew the second.",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {} }, "save": "t" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 100 }, "save": "c1", "expect": { "length": 1 } },
+    { "op": "sleep", "args": { "ms": 250 } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c2", "expect": { "length": 1 } },
+    { "op": "expect", "target": "$c2.0", "equals": { "status": "running", "worker_id": "w1", "attempt": 2 } },
+
+    { "op": "progress", "args": { "id": "$t.id", "worker_id": "w1", "attempt": "$c1.0.attempt", "progress": 0.9 }, "expectError": "LostLease" },
+    { "op": "heartbeat", "args": { "id": "$t.id", "worker_id": "w1", "attempt": "$c1.0.attempt", "lease_ms": 60000 }, "expectError": "LostLease" },
+    { "op": "heartbeat_batch", "args": { "ids": ["$t.id"], "attempts": ["$c1.0.attempt"], "worker_id": "w1", "lease_ms": 60000 }, "expect": { "length": 0 } },
+    { "op": "succeed", "args": { "id": "$t.id", "worker_id": "w1", "attempt": "$c1.0.attempt", "result": { "from": "stale" } }, "expectError": "LostLease" },
+    { "op": "complete", "args": { "id": "$t.id", "worker_id": "w1", "attempt": "$c1.0.attempt", "result": { "from": "stale" } }, "expectError": "LostLease" },
+    { "op": "fail", "args": { "id": "$t.id", "worker_id": "w1", "attempt": "$c1.0.attempt", "error": { "message": "stale" }, "retryable": false }, "expectError": "LostLease" },
+
+    { "op": "get", "args": { "id": "$t.id" }, "save": "g", "expect": { "equals": { "status": "running", "worker_id": "w1", "attempt": 2, "progress": null } } },
+    { "op": "expect", "target": "$g.lease_until_ms", "equalsRef": "$c2.0.lease_until_ms" },
+
+    { "op": "heartbeat_batch", "args": { "ids": ["$t.id"], "attempts": ["$c2.0.attempt"], "worker_id": "w1", "lease_ms": 5000 }, "expect": { "length": 1 } },
+    { "op": "complete", "args": { "id": "$t.id", "worker_id": "w1", "attempt": "$c2.0.attempt", "result": { "from": "current" } } },
+    { "op": "get", "args": { "id": "$t.id" }, "expect": { "equals": { "status": "succeeded", "attempt": 2, "result": { "from": "current" } } } }
+  ]
+}

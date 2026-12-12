@@ -839,7 +839,10 @@ class Worker:
             # complete (not succeed): finalizes as canceled if a cancel was
             # requested while the handler ran, else succeeded.
             await self._store.complete(
-                task_id=ctx.task_id, worker_id=self._worker_id, result=result
+                task_id=ctx.task_id,
+                worker_id=self._worker_id,
+                attempt=ctx.attempt,
+                result=result,
             )
             ctx._mark_settled()
         except LostLease:
@@ -952,6 +955,7 @@ class Worker:
                 try:
                     renewed = await self._store.heartbeat_batch(
                         task_ids=[c.task_id for c in live],
+                        attempts=[c.attempt for c in live],
                         worker_id=self._worker_id,
                         lease_ms=self._lease_ms,
                     )
@@ -975,6 +979,7 @@ class Worker:
             await self._store.fail(
                 task_id=ctx.task_id,
                 worker_id=self._worker_id,
+                attempt=ctx.attempt,
                 error=envelope,
                 retryable=retryable,
                 delay_ms=fail_delay_ms(

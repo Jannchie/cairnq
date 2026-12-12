@@ -202,7 +202,10 @@ and a JSON protocol.
 - **Key conflict strategies**: `reuse` (dedupe work in flight), `reuse-succeeded`
   (also serve a finished result as a cache), `reject`, `replace`.
 - **Lease-based claim** with heartbeat and automatic recovery — a crashed worker's
-  task is redelivered after its lease expires. A worker only claims tasks it has a
+  task is redelivered after its lease expires. A task belongs to the attempt that
+  claimed it until it is recovered, so a handler that finishes late keeps its
+  result, and one left over from an earlier attempt cannot write to a later one.
+  A worker only claims tasks it has a
   handler for, so workers with different handler sets share a queue safely — which
   is what makes a Python API and a TypeScript worker on one `default` queue work.
 - **At-least-once execution** (honestly — see below). Retries with jittered

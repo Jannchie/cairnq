@@ -100,11 +100,13 @@ class TaskContext:
 
     @property
     def lost_lease(self) -> bool:
-        """True once this worker has lost the task's lease — it expired and
-        another worker reclaimed it. Nothing this handler writes will be recorded
-        any more and the task is already running elsewhere, so a long handler
-        should check this (or await `lease_lost`) and bail out instead of
-        continuing to do side effects."""
+        """True once this attempt has lost the task — its lease expired and the
+        task was recovered, and possibly claimed again by another worker or by
+        this one. A lease that merely ran out does not count: until someone
+        recovers the task the attempt still owns it. Nothing this handler writes
+        will be recorded any more and the task may already be running again, so a
+        long handler should check this (or await `lease_lost`) and bail out
+        instead of continuing to do side effects."""
         return self._lease_lost.is_set()
 
     @property
@@ -140,10 +142,11 @@ class TaskContext:
     def _require_lease(self) -> None:
         """The half of the gate that asks only "is this attempt still mine?".
 
-        Checked locally, not just via the store's ownership check — after an
-        abandoned (timed-out) attempt the same worker may re-claim this task
-        under the same worker_id, and a zombie handler's write would then pass
-        ownership against the NEW attempt.
+        Checked locally, not just via the store's ownership check. The store
+        fences by attempt, so it refuses a zombie handler once the task has been
+        claimed again — but an attempt the worker abandoned by itself (a timeout)
+        is still the running attempt in the store until the worker's own failure
+        write lands, and `submit` is not an owned write at all.
 
         `_owned` layers the settled check on top for writes to this task;
         `submit` takes this half alone, because a handler may legitimately settle
@@ -174,14 +177,21 @@ class TaskContext:
     async def progress(self, value: float | None, message: str | None = None) -> Task:
         return await self._owned(
             lambda: self._store.progress(
-                task_id=self._task.id, worker_id=self._worker_id, progress=value, message=message
+                task_id=self._task.id,
+                worker_id=self._worker_id,
+                attempt=self._task.attempt,
+                progress=value,
+                message=message,
             )
         )
 
     async def heartbeat(self) -> Task:
         return await self._owned(
             lambda: self._store.heartbeat(
-                task_id=self._task.id, worker_id=self._worker_id, lease_ms=self._lease_ms
+                task_id=self._task.id,
+                worker_id=self._worker_id,
+                attempt=self._task.attempt,
+                lease_ms=self._lease_ms,
             )
         )
 
@@ -216,7 +226,10 @@ class TaskContext:
             return None
         task = await self._owned(
             lambda: self._store.complete(
-                task_id=self._task.id, worker_id=self._worker_id, result=result
+                task_id=self._task.id,
+                worker_id=self._worker_id,
+                attempt=self._task.attempt,
+                result=result,
             )
         )
         self._mark_settled()
@@ -254,7 +267,10 @@ class TaskContext:
 
         async def settle() -> Task:
             task, _ = await self._store.complete_in(
-                task_id=self._task.id, worker_id=self._worker_id, write=write
+                task_id=self._task.id,
+                worker_id=self._worker_id,
+                attempt=self._task.attempt,
+                write=write,
             )
             return task
 
@@ -276,6 +292,7 @@ class TaskContext:
             lambda: self._store.fail(
                 task_id=self._task.id,
                 worker_id=self._worker_id,
+                attempt=self._task.attempt,
                 error=envelope,
                 retryable=retryable,
                 delay_ms=fail_delay_ms(

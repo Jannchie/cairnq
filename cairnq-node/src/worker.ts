@@ -780,7 +780,12 @@ export class Worker {
     try {
       // complete (not succeed): finalizes as canceled if a cancel was requested
       // while the handler ran, else succeeded.
-      await this.store.complete({ taskId: ctx.taskId, workerId: this.ownId, result });
+      await this.store.complete({
+        taskId: ctx.taskId,
+        workerId: this.ownId,
+        attempt: ctx.attempt,
+        result,
+      });
       ctx.markSettled();
     } catch (err) {
       if (err instanceof LostLease) {
@@ -902,6 +907,7 @@ export class Worker {
         try {
           const renewed = await this.store.heartbeatBatch({
             taskIds: live.map((c) => c.taskId),
+            attempts: live.map((c) => c.attempt),
             workerId: this.ownId,
             leaseMs,
           });
@@ -935,6 +941,7 @@ export class Worker {
       await this.store.fail({
         taskId: ctx.taskId,
         workerId: this.ownId,
+        attempt: ctx.attempt,
         error: envelope,
         retryable,
         delayMs: failDelayMs(ctx.attempt, retryable, this.backoffMs, this.backoffMaxMs),
