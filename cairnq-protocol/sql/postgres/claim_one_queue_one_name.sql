@@ -23,6 +23,7 @@ from (
       and queue = :queue
       and name = :name
       and run_at_ms <= (extract(epoch from clock_timestamp()) * 1000)::bigint
+      and (expires_at_ms is null or expires_at_ms > (extract(epoch from clock_timestamp()) * 1000)::bigint)
     -- Ordered by when a task became DUE, not when it was created: see migration
     -- 0008 for why, for what it costs a mixed-version fleet, and for which of
     -- these four statements the index can serve without a sort.

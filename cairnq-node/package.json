@@ -37,7 +37,7 @@
     "bench:sweep": "tsx bench/sweep.ts",
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/types/tsconfig.json"
   },
   "peerDependencies": {
     "better-sqlite3": "^13.0.2",

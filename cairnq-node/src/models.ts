@@ -5,15 +5,30 @@
 export const STATUSES = ["queued", "running", "succeeded", "failed", "canceled"] as const;
 export type TaskStatus = (typeof STATUSES)[number];
 
-export interface Task {
+/**
+ * The JSON error envelope (see PROTOCOL.md): what a failed attempt records in
+ * `error`, whoever recorded it — a thrown error, a `TaskError`, `ctx.fail`, a
+ * missing handler, an expired lease. `code` is the field to branch on.
+ *
+ * A type alias rather than an interface so it stays assignable to
+ * `Record<string, unknown>`, which is how code written against the untyped
+ * `error` tends to pass it on.
+ */
+export type ErrorEnvelope = {
+  type: string;
+  code: string;
+  message: string;
+  retryable: boolean;
+  details: Record<string, unknown>;
+};
+
+/** Every column of a task but the three whose type follows from its status. */
+interface TaskColumns<P> {
   id: string;
   name: string;
   queue: string;
-  status: TaskStatus;
-  payload: any;
+  payload: P;
   metadata: any;
-  result: any | null;
-  error: any | null;
   progress: number | null;
   message: string | null;
   attempt: number;
@@ -22,6 +37,10 @@ export interface Task {
   worker_id: string | null;
   lease_until_ms: number | null;
   run_at_ms: number;
+  /** The deadline for being started (`expiresInMs` at submit), or null. A
+   * queued task past it is never claimed and ends `failed` with code
+   * `expired`; a running one is unaffected. */
+  expires_at_ms: number | null;
   cancel_requested_at_ms: number | null;
   parent_id: string | null;
   root_id: string | null;
@@ -30,6 +49,34 @@ export interface Task {
   updated_at_ms: number;
   completed_at_ms: number | null;
 }
+
+/**
+ * What `status`, `result` and `error` can be together — the part of a task that
+ * a check on `status` narrows.
+ *
+ * A result exists on a succeeded task and nowhere else: nothing but success
+ * writes one, and a succeeded task cannot be retried. A failed task always
+ * carries the envelope of the failure that ended it. Elsewhere `error` is
+ * whatever the last attempt that failed left behind, if any did — a task that
+ * succeeded on its second attempt still shows why the first one failed.
+ */
+type TaskOutcome<R> =
+  | { status: "succeeded"; result: R; error: ErrorEnvelope | null }
+  | { status: "failed"; result: null; error: ErrorEnvelope }
+  | { status: "queued" | "running" | "canceled"; result: null; error: ErrorEnvelope | null };
+
+/**
+ * A task row. `P` and `R` are its payload and result types: both default to
+ * `any`, so an untyped `Task` reads as it always did, and `submit(def, ...)` /
+ * `wait(task)` fill them in from a `TaskDef<P, R>`.
+ *
+ * A union over `status`, so the check a caller already writes is the one that
+ * types the rest: inside `if (task.status === "succeeded")`, `task.result` is
+ * `R`; inside `if (task.status === "failed")`, `task.error` is an
+ * `ErrorEnvelope`. That makes `submit` + `wait` the non-throwing counterpart of
+ * `call`, with no cast on either branch.
+ */
+export type Task<P = any, R = any> = TaskColumns<P> & TaskOutcome<R>;
 
 /** The id + status pair the wait loop polls on (see get_status.sql) — a probe,
  * not a snapshot: everything else about the task is deliberately not read. */
@@ -47,6 +94,7 @@ export const JSON_COLUMNS = ["payload", "result", "error", "metadata"] as const;
 export const MS_COLUMNS = [
   "lease_until_ms",
   "run_at_ms",
+  "expires_at_ms",
   "cancel_requested_at_ms",
   "created_at_ms",
   "updated_at_ms",
@@ -118,6 +166,10 @@ export function cancelRequested(task: Task): boolean {
 // don't compare status strings by hand.
 export const isQueued = (task: Task): boolean => task.status === "queued";
 export const isRunning = (task: Task): boolean => task.status === "running";
-export const isSucceeded = (task: Task): boolean => task.status === "succeeded";
-export const isFailed = (task: Task): boolean => task.status === "failed";
+export const isSucceeded = <P, R>(
+  task: Task<P, R>,
+): task is Extract<Task<P, R>, { status: "succeeded" }> => task.status === "succeeded";
+export const isFailed = <P, R>(
+  task: Task<P, R>,
+): task is Extract<Task<P, R>, { status: "failed" }> => task.status === "failed";
 export const isCanceled = (task: Task): boolean => task.status === "canceled";

@@ -98,10 +98,11 @@ running -> failed              (fail, terminal)
 running -> queued              (fail retryable & attempt<max & no pending cancel;
                                 or lease recovery under the same condition)
 queued  -> canceled            (cancel)
+queued  -> failed              (expire_queued, expire_one: `expires_at_ms` passed unclaimed)
 running -> (cancel_requested)  (cancel; cooperative — worker exits via ctx.canceled())
 running -> canceled            (complete / fail / lease recovery, when a cancel
                                 was requested — cancel wins over every outcome)
-failed/canceled -> queued      (retry)
+failed/canceled -> queued      (retry; clears `expires_at_ms`)
 terminal -> (deleted)          (purge, past a retention cutoff)
 ```
 
@@ -130,8 +131,8 @@ A worker **leases** a task rather than popping it:
   SDK does that differently — see "Concurrency, limits & security"). Claim order is
   deterministic in both dialects: `priority desc, run_at_ms asc, id asc` — FIFO
   at millisecond granularity, with same-millisecond ties broken stably by the id
-  (its random half decides, not submit order). `list` breaks its
-  `created_at_ms desc` ties the same way.
+  (its random half decides, not submit order). `list` is ordered by the id
+  alone, newest first — see "Operations".
   - **By `run_at_ms`, not `created_at_ms`.** The two are the same number for a
     task that was never delayed or retried (`insert_task` sets
     `run_at_ms = now + delay`), so ordinary FIFO is unchanged; they differ only
@@ -265,13 +266,82 @@ A worker **leases** a task rather than popping it:
 > transaction; the handler runs transaction-free; progress/heartbeat/succeed/fail
 > are each their own short write. This keeps SQLite's single-writer limit a non-issue.
 
+## Start deadline and conditional cancel
+
+Three ways to say "this work is only worth doing if it starts soon". They exist
+because the alternative — wait, read the status, cancel if it still says
+`queued` — is two statements with room for a claim between them.
+
+**`expires_in_ms` on `submit`** stamps `expires_at_ms` (migration `0012`; null
+when absent). It is a deadline for being *started*, counted from the submit like
+`delay_ms`, so it must be greater than the delay; SDKs reject a value that is
+not.
+
+- A queued task at or past `expires_at_ms` is **never claimed**: all four claim
+  statements filter on it, so the guarantee does not depend on anything having
+  swept first.
+- `expire_queued` turns such a task terminal: `failed`, with the envelope
+  `{ "type": "Expired", "code": "expired", "retryable": false }` replacing any
+  error a previous attempt recorded, and `attempt` left where it was. Not
+  `canceled` — nobody asked for the task to stop, and a caller has to be able
+  to tell the two apart. It runs at the start of the claim transaction, and
+  like `recover_leases` it is not filtered by queue or name: settling an
+  overdue task is every worker's job. `claimable_probe` has an arm for it, so an overdue task alone is enough
+  to open the transaction. On Postgres the transition fires `cairnq_done`.
+- The deadline holds **whenever the task is `queued`**, which includes waiting
+  for a retry or for redelivery after lease recovery: a retry that would start
+  past the deadline is not delivered.
+- A **running** task is unaffected. The deadline bounds the wait for a worker,
+  not the work; bounding the work is `max_run_ms`.
+- An explicit `retry` clears `expires_at_ms`. The deadline belonged to the
+  submit, and a task retried by hand is meant to run. An SDK from before the
+  column does not clear it — its `retry` never names the column — so a task
+  with a deadline retried by such an SDK is expired again by the next worker
+  that knows it.
+- A keyed `submit` that finds its key on a queued task with a deadline runs
+  `expire_one` on that task before its strategy reads it. An overdue task no
+  worker has swept yet is therefore `failed`/`expired` by the time the strategy
+  decides: `reuse` and `reuse-succeeded` insert a new task instead of handing
+  back one that can only fail, and `replace` finds nothing left to cancel.
+  `reject` raises either way and settles nothing. `expire_one` is
+  `expire_queued` for a single id, and unlike it waits for a row another
+  transaction holds: a task a worker's sweep is failing at that moment must
+  not read back as queued. It settles no other overdue task.
+- Until it is swept an overdue task is still a `queued` row, and counts toward
+  `queue_depth` like any other.
+
+The sweep is driven by workers, at the cadence of lease recovery. With no
+worker polling, an overdue task stays `queued` in the table — still never
+claimable — until one does; a waiter that needs an answer by a certain time
+bounds its own wait as before.
+
+An SDK older than migration `0012` does not name the column and is otherwise
+unaffected, but its claim statements carry no deadline filter, so it **will run
+an overdue task**. Deadlines are reliable once every worker on the installation
+has been upgraded.
+
+**`cancel` with `if_queued`** cancels only a task no worker has. The statement
+matches `queued` rows alone, so a running task is left untouched — no cancel
+request is recorded — and the answer is the same "no row" a terminal or unknown
+task gives. A row back therefore means exactly one thing: the task is `canceled`
+and no handler was running it — it was waiting for a worker, for its first
+attempt or for a retry. `cancel_by_key` takes the same flag.
+
+**`call` with cancel-on-timeout** is SDK orchestration, not a statement: when the
+wait times out, the SDK issues an ordinary `cancel` (queued → `canceled`, running
+→ cancel requested) and then raises the timeout it would have raised anyway,
+carrying the task as that cancel left it — or as it ended, when it settled
+between the timeout and the cancel: the timeout is still what the caller gets,
+with a `succeeded` task's result on the snapshot.
+
 ## Key conflict (`cairnq_task_keys`)
 
 `key` is a business-stable pointer to the *current* task; `task_id` is one
 execution. On `submit` with a `key`, inside one transaction:
 
-- `reuse` — the recorded task is still `queued`/`running` → return it. Terminal →
-  insert a new task and repoint the key.
+- `reuse` — the recorded task is still `queued`/`running` → return it (unless
+  its cancellation has been requested, below). Terminal → insert a new task and
+  repoint the key.
 - `reuse-succeeded` — as `reuse`, and a `succeeded` task is returned too (result
   and all). `failed`/`canceled` → insert a new task and repoint the key.
 - `reject` — key exists → raise `AlreadyExists`, whatever the task's state.
@@ -314,6 +384,22 @@ statement snapshots). Pinned by `key_reuse_after_purge`.
 >
 > Pinned by `key_reuse_terminal`, `key_reuse_succeeded` and `key_reuse_failed`.
 
+> **A cancel-requested task counts as finished.** A `running` task with
+> `cancel_requested_at_ms` set has one possible ending under a worker — it
+> settles through `complete`, where cancel wins over every outcome — so `reuse`
+> and `reuse-succeeded` treat it as they treat a `canceled` one: insert a new
+> task and repoint the key. Handing it back would give the caller a task that is
+> already lost, and every submit under that key would keep receiving it until
+> the handler noticed. `reject` still raises: the key exists.
+>
+> Two consequences. The doomed task's handler runs until it notices, so for
+> that span **two handlers of one key can be running**: a key deduplicates
+> submits, it is not a lock on the work. And the doomed task keeps the
+> `cancel_requested_at_ms` of its first request — `cancel` on a running task
+> that was already asked does not move it.
+>
+> Pinned by `key_reuse_cancel_requested`.
+
 ## Operations
 
 Client-side (API role): `submit`, `get`, `get_by_key`, `get_status`,
@@ -322,7 +408,8 @@ Client-side (API role): `submit`, `get`, `get_by_key`, `get_status`,
 `call` (polling loops over the statements above, not statements of their own).
 Worker-side: `claim` (and its
 `claim_one_queue` / `claim_one_name` / `claim_one_queue_one_name`
-specializations), `heartbeat`, `heartbeat_batch`, `progress`, `complete`,
+specializations), `claim_heads` (the read a worker orders separate draws by —
+see "A claim draws a separate quota per name"), `heartbeat`, `heartbeat_batch`, `progress`, `complete`,
 `succeed`, `fail`.
 
 Connect-time, run by both SDKs before any of the above: `protocol_version` (the
@@ -330,6 +417,10 @@ version guard), `installations` (the schema guard — see "Schema" below) and, o
 Postgres, `lock_migrations` (the cold-start lock — see "Schema" below).
 None is a state transition: the first two are reads the SDK makes on the way up,
 the third a lock held for the length of one transaction.
+
+Beside the task table: `worker_beat`, `worker_gone` and `list_workers`, which
+keep and read `cairnq_workers` — see "Worker presence" below. None of them
+touches a task.
 
 `stats` is the one aggregate read: task counts grouped by queue and status
 (`stats.sql`). SDKs zero-fill the statuses a queue has no rows in; a queue with
@@ -356,7 +447,8 @@ Delayed tasks (`run_at_ms` in the future) count — they are queued work that wi
 run, and excluding them would let an unbounded pile of them through a gate.
 
 `claim` first runs a read-only `claimable_probe`; only if it reports work does it
-open the claim transaction (recover expired leases + claim). Both dialects ship
+open the claim transaction (`expire_queued` for queued tasks past their start
+deadline + recover expired leases + claim). Both dialects ship
 one, for different reasons. On SQLite it keeps idle workers off the single write
 lock — the reason the probe exists at all. On Postgres readers don't block
 writers and `FOR UPDATE SKIP LOCKED` makes concurrent claims non-contending, so
@@ -437,10 +529,63 @@ removed.
 residual predicate whichever form it takes. The plans are pinned by tests rather
 than by these paragraphs (`test_query_plans.py`).
 
+**`list` returns tasks newest first, ordered by `id desc`.** An id is a ULID, so
+that is creation order to the millisecond — by the clock of the SDK that minted
+it, with tasks of one millisecond in the order their random halves sort — and it
+is the one order an index already holds: the primary key. The first page of an
+unfiltered `list` therefore costs its `limit`. Ordered by `created_at_ms`, which
+no index covers, it cost a sort of the whole table.
+
+Paging is by cursor. `before_id` restricts the result to tasks whose id sorts
+before it, so the id of the last task of one page is the cursor for the next,
+and an empty page is the end. The cursor is a position, not a reference: the
+task it names may have been purged since. Two things follow that `offset` cannot
+offer. A page costs the same wherever it is, being a seek to the cursor rather
+than a walk past everything before it; and tasks submitted while a caller pages
+do not move the pages still to come, because a new id sorts after every cursor
+handed out before its millisecond. (Within one millisecond the order of ids is
+random, so a task minted in the same millisecond as the cursor's can land on a
+later page; and an SDK whose clock runs behind mints ids that sort earlier
+than their arrival, so a task from one can land among pages already read.
+Nothing is skipped or returned twice either way.)
+`offset` is still accepted, alone or after a cursor, and still reads and
+discards what it skips.
+
+The cursor is an optional filter like the others and is specialized like them:
+supplied, `(:before_id is null or id < :before_id)` runs as `id < :before_id`.
+Left in its optional form it would be a per-row check on a scan from the newest
+task down — the walk the cursor exists to avoid.
+
+A filter keeps both properties. `status`, `queue` and `name` each have an index
+of the filter's column followed by the id (migration `0014`), so a `list` by
+one of them is found by the filter and is already in the order it is returned
+in: the first page costs its `limit` and a cursor page is a seek, whether the
+value is on every task or on ten, and whether or not the planner has statistics
+— pinned by test. `correlation_id` has the same kind of index for a different
+reason: most tasks have none, SQLite's average for the column counts the NULLs,
+and on that estimate a cursor page of a chain walked the primary key instead.
+`root_id` usually matches a handful of rows and every task has one; it keeps
+its one-column index, under a cursor too, and sorts what it matches — so a
+page of one root's tasks costs the size of that root's tree, which is felt
+when a single root fans out to tens of thousands of tasks.
+
+Several of `status`, `queue` and `name` together have no index of their own.
+The planner reads through one filter's index and checks the others row by row,
+or seeks a claim index and sorts what matched, and SQLite chooses by each
+column's average selectivity, not by the values asked for. A combination that
+is rare among the rows it reads through — `failed` tasks of a busy queue, read
+through the queue's index — costs a walk of that filter's rows: about 60 ms
+where the queue holds 67k of 200k tasks, and up to one pass over the table
+when the filter read through is `succeeded`. Postgres keeps counts per value
+and can read through the rarer filter.
+
 `get_status` / `get_status_by_key` are the **status-only probes** behind the wait
 loop: `id` and `status` alone, because a waiting caller asks nothing but "is it
 finished yet" and re-reading the whole row would drag the payload back — and
-re-parse it — on every poll beat for the life of the wait.
+re-parse it — on every poll beat for the life of the wait. (`get_status_by_key`
+also returns `cancel_requested_at_ms`, for the depth gate of a keyed submit: a
+running task with a cancel request is not reused, so that submit inserts and
+has to wait like any other insert.)
 
 `wait` and `call` are **SDK-orchestrated polling** over those probes: the interval
 starts at 100ms and grows 1.5× to a 500ms ceiling (the caller may move both ends;
@@ -454,6 +599,11 @@ task keeps running**. The error carries a task snapshot read on the timeout path
 and its message says what state the task was stuck in (never claimed / queued /
 still running) — diagnostic text each SDK composes for itself, not part of the
 contract.
+
+For a task that timed out still `queued`, the SDK also reads who was there to run
+it and puts the count on the error as `served_by` / `servedBy` (see "Worker
+presence"): 0 is "no running worker reports a handler for this name on this
+queue", anything else is "they are busy, or the task is behind a backlog".
 
 ## Batch delivery
 
@@ -533,13 +683,132 @@ record. Consequences worth stating:
   leave those slots idle until the next poll.
 
   Draw order is an SDK scheduling choice, not a contract — it leaves no trace in
-  the database and conformance cannot observe it. Worth stating anyway: an SDK
-  serving draws in a fixed order lets the first name take the whole budget every
-  poll and starves the rest behind its backlog, so both SDKs here rotate the
-  starting point between polls.
+  the database and conformance cannot observe it. Worth stating anyway, because
+  it decides **how far `priority` reaches**. The claim statement orders rows
+  inside one draw, so on its own `priority` compares tasks whose names share a
+  draw and says nothing between two names that draw separately — which means
+  giving a name a `batch` or a `resource` would silently change what its
+  priority is compared against. Both SDKs close that gap: when more than one
+  draw could claim, they first read `claim_heads` — for each name, the priority
+  of the first due row its draw would take — and give the next **call** to the
+  draw that leads, reading that draw's head again before the call after it. One
+  call at a time, because a draw that took everything it had room for would
+  carry the rows behind its head along: a `query` at 10 with a backlog at 0
+  would take two free units from an `ingest` at 5. A task at priority 10 is
+  therefore claimed before a task at 0 whenever one worker could run either,
+  whichever names they carry; a draw with no due row is skipped rather than
+  executed empty, and the last draw left with anything due takes the rest of
+  the budget in one statement. What it does not do is preempt, or split a
+  batch: a call already running finishes first, and a batch is filled from its
+  own name, so a high-priority task in a batched name rides with the tasks
+  next in line for that name, whatever their priority — one call's worth.
+  The heads are read before the claims and not locked, so between workers
+  the order is as good as the read: when another worker takes a head in
+  between, this one's draw takes the next due row of that name instead —
+  whatever its priority — or comes back empty. One call out of order at
+  most for each name in a poll, and never a task claimed twice.
+
+  Between draws at the same priority, an SDK
+  serving them in a fixed order lets the first name take the whole budget every
+  poll and starves the rest behind its backlog, so both SDKs here serve the draw
+  that has gone longest without claiming a row first — longest since its last
+  call, so two names that share three free slots start A, B, A and then B, A,
+  B. Only a draw that claimed
+  something gives up its place: one passed over because its resource was at
+  capacity, or because nothing of its was queued, is still first when that
+  changes. A draw waiting on a resource at capacity is also left out of the
+  probe's name filter, so work this worker cannot start right now does not open
+  a transaction on every poll for the length of the call holding the resource.
+  A handler may be registered while the worker runs: the draws are rebuilt from
+  the registrations, and a handler, `batch` or `resource` given then binds the
+  tasks claimed from the next poll on — a task a claim already in flight took
+  was claimed under the registrations that claim started with, and is split
+  into calls, charged to a resource and run by them.
 - A batch is **never padded**: a chunk goes to the handler at whatever size the
   claim produced. Waiting to fill one would trade latency for a batch size the
   backlog will supply on its own when it is large enough to matter.
+
+## Worker presence
+
+A task nobody claims is `queued` and stays so, whether no worker handles its name
+or every worker that does is busy. The task table cannot tell the two apart: a
+worker leaves no trace in it until it claims something. So each worker reports
+itself in a table of its own, `cairnq_workers` (migration `0013`), one row per
+running worker:
+
+| Column | |
+|---|---|
+| `worker_id` | the id the worker claims under — what `locked_by` holds |
+| `queues` | the queues it claims from |
+| `names` | the task names it has handlers for |
+| `started_at_ms` | its first report |
+| `heartbeat_at_ms` | its latest report |
+| `alive_until_ms` | until when that report stands |
+
+Three statements, none of which reads or writes a task:
+
+- **`worker_beat`** upserts the row: `queues`, `names` and `heartbeat_at_ms` are
+  replaced, `alive_until_ms` becomes now + `ttl_ms`, and `started_at_ms` is set
+  only by the first report.
+- **`worker_gone`** deletes the row of `worker_id` when one is given, and in
+  every case the rows whose `alive_until_ms` has passed. It returns the ids it
+  removed.
+- **`list_workers`** returns the rows whose `alive_until_ms` is still ahead,
+  oldest first. A lapsed row is not listed whether or not anything has removed
+  it yet, so the answer does not depend on when a sweep last ran.
+
+The clock is the lease clock: the database's on Postgres, the SDK's on SQLite.
+On SQLite the processes sharing a file are therefore assumed to share a clock,
+as they do on one host: a process whose clock runs ahead by most of a report's
+lifetime would sweep away the rows of workers that are still running, until
+their next report puts them back.
+
+What a worker does with them is the same in both SDKs:
+
+- It reports **before its first claim**, then every `presence_interval_ms` /
+  `presenceIntervalMs` (default 15 000), each report standing for three
+  intervals — a worker has to miss two in a row before it reads as gone while it
+  is running. Each report is followed by a `worker_gone` with no id, which is
+  what removes the rows of workers that died: they have no owner left to do it.
+- When it stops it calls `worker_gone` with its own id as soon as it has left
+  the claim loop, so a worker that stopped cleanly is delisted at once, while
+  one that was killed stays listed until its last report lapses (45 s at the
+  default). A run that fails is delisted like one that stopped. A run that is
+  cancelled (Python: the task awaiting `run()`) cannot wait on the store: it
+  stops reporting at once and its row lapses like a killed worker's.
+- The report runs on its own timer, **not in the claim path**. An idle SQLite
+  worker polls without taking the write lock at all (`claimable_probe`), and a
+  report per poll would give that back; on the timer it costs two single-row
+  writes per interval per worker.
+- A report that fails is handed to `on_error` / `onError` with phase `presence`
+  and retried by the next one. No task depends on it.
+- An interval of 0 turns reporting off. The worker runs tasks all the same and
+  is not listed.
+
+**Presence is advisory.** Nothing in `claim`, lease recovery or any state
+transition reads `cairnq_workers`; a row that is wrong or missing costs a
+diagnostic, never a task. A dead worker's tasks come back through their leases
+exactly as before.
+
+The readers are `list_workers`, `has_worker(name, queue?)` — whether a listed
+worker has `name` among its names, and `queue` among its queues when one is
+given — and the timeout path of `wait` described under "Operations": one
+`list_workers` read, only when a wait has timed out on a task still `queued`. A
+read that fails leaves `served_by` null and the `TaskTimeout` otherwise as it
+was.
+
+What the answer does not cover:
+
+- A worker on an SDK older than migration `0013`, or one with reporting turned
+  off, claims and runs tasks without ever being listed. "No worker reports this
+  name" is therefore strong evidence, not proof.
+- A worker that died is listed until its last report lapses.
+- `names` is what the worker had registered at its latest report, so a handler
+  registered afterwards shows up one interval later.
+
+The table is bounded by the number of workers and is outside `purge` and
+retention. If no worker ever runs again, the rows left behind stay in the table
+and are never listed.
 
 ## Push wakeups (Postgres only)
 
@@ -657,7 +926,9 @@ exception object:
 
 SDKs wrap a terminal `failed` task's envelope as `TaskFailed` (both SDKs), with
 the envelope's fields unpacked onto the exception and the id of the task that
-failed beside them.
+failed beside them. Both export the shape itself as `ErrorEnvelope`, the type of
+a task's `error`. A `failed` task always has one; a task in any other status may
+still carry the envelope of an earlier attempt, since only `retry` clears it.
 
 Errors the *worker* survives — a `claim` that threw, a store write that failed
 while finalizing — are not task state and never reach the database. They go to the
@@ -785,7 +1056,7 @@ contract that an existing SDK could get wrong.
 
 Ordinals are **one sequence shared by both dialects**, so a dialect may have no
 file at an ordinal — `0003` is the Postgres-only LISTEN/NOTIFY trigger, and SQLite
-goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011. A migration that closes an ordinal sets
+goes 0001, 0002, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012, 0013, 0014. A migration that closes an ordinal sets
 `schema_version` to it in *every* dialect it ships in, so the two never report
 different numbers for the same schema. (`0003` predates this rule and sets nothing, which is why both dialects
 read 2 until 0004 takes them to 4.)

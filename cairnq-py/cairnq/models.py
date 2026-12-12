@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, fields
-from typing import Any, Generic, Literal, TypeVar, get_args
+from typing import Any, Generic, Literal, TypedDict, TypeVar, get_args
 
 # TaskStatus is the canonical declaration within the Python SDK; STATUSES derives
 # from it (via get_args) so the type and the runtime set can't drift apart. The
@@ -19,6 +19,7 @@ _JSON_COLUMNS = ("payload", "result", "error", "metadata")
 _MS_COLUMNS = (
     "lease_until_ms",
     "run_at_ms",
+    "expires_at_ms",
     "cancel_requested_at_ms",
     "created_at_ms",
     "updated_at_ms",
@@ -32,6 +33,19 @@ def is_terminal_status(status: TaskStatus) -> bool:
     this for a task; this answers it for a status that arrived on its own — from
     `get_status`, or a caller's own storage."""
     return status in TERMINAL
+
+class ErrorEnvelope(TypedDict):
+    """The JSON error envelope (see PROTOCOL.md): what a failed attempt records
+    in `error`, whoever recorded it — a raised exception, a `TaskError`,
+    `ctx.fail`, a missing handler, an expired lease. `code` is the field to
+    branch on. A plain dict at runtime; the name is for annotations."""
+
+    type: str
+    code: str
+    message: str
+    retryable: bool
+    details: dict[str, Any]
+
 
 P = TypeVar("P")
 R = TypeVar("R")
@@ -84,7 +98,7 @@ class Task:
     payload: dict[str, Any]
     metadata: dict[str, Any]
     result: dict[str, Any] | None = None
-    error: dict[str, Any] | None = None
+    error: ErrorEnvelope | None = None
     progress: float | None = None
     message: str | None = None
     attempt: int = 0
@@ -93,6 +107,10 @@ class Task:
     worker_id: str | None = None
     lease_until_ms: int | None = None
     run_at_ms: int = 0
+    #: The deadline for being started (`expires_in_ms` at submit), or None. A
+    #: queued task past it is never claimed and ends `failed` with code
+    #: `expired`; a running one is unaffected.
+    expires_at_ms: int | None = None
     cancel_requested_at_ms: int | None = None
     parent_id: str | None = None
     root_id: str | None = None
