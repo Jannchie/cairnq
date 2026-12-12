@@ -357,7 +357,9 @@ worker = Worker.sqlite("tasks.db")      # or Worker.postgres(dsn)
   single-writer bottleneck. LISTEN/NOTIFY additionally wakes idle workers and
   `wait`/`call` the moment a task is queued or finishes — millisecond pickup
   instead of the poll interval, with polling kept as the fallback (a lost
-  notification costs one poll, never a task). Needs the optional driver:
+  notification costs one poll, never a task). While the push is shown to deliver, `wait` and
+  `call` on a task back that fallback off to one read every 5s instead of every
+  500ms. Needs the optional driver:
   `cairnq[postgres]` / `pg` — or, in the TypeScript SDK, no driver of its own at
   all: given a `PgExecutor` over the one the application already runs, cairnq
   joins that session, and `ctx.succeedIn()` then commits a task's settlement in

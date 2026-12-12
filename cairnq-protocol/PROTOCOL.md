@@ -590,7 +590,8 @@ has to wait like any other insert.)
 `wait` and `call` are **SDK-orchestrated polling** over those probes: the interval
 starts at 100ms and grows 1.5× to a 500ms ceiling (the caller may move both ends;
 the defaults are the contract), so a short task stays responsive while a long wait
-doesn't re-read every 100ms for an hour. The full row is read only once the probe
+doesn't re-read every 100ms for an hour. Where a push covers the wait the default
+ceiling is 5s instead (see "Push wakeups"). The full row is read only once the probe
 reports a terminal status — and read *again through the probe's own path*
 (`get` / `get_by_key`), so a row purged or a key repointed between the two reads
 means the wait simply continues. This is the only non-SQL operation, read-only.
@@ -819,7 +820,8 @@ retryable fail / retry / lease recovery — and **`cairnq_done`** (payload: task
 id) when a task reaches a terminal status. The trigger lives in the database, so
 every writer wakes listeners, whichever SDK or version wrote the row.
 
-Both channel names are **database-scoped**, not schema-scoped — that is how
+The channel names — these two, and `cairnq_probe` below — are
+**database-scoped**, not schema-scoped — that is how
 Postgres NOTIFY works, and no `search_path` changes it. So two cairnq
 installations in different schemas of ONE database hear each other: a queue name
 they happen to share (`default`, most likely) wakes the other's workers. Nothing
@@ -860,6 +862,43 @@ resolves the key (or finds it repointed) is repeated once with the watch open �
 on every store, SQLite included, where it is one extra status read per wait.
 A watch opened before the LISTEN subscription is up is marked when it comes up,
 so its next wait returns at once: what finished in between notified nobody.
+
+With the push live, the poll under a wait on a task id is only a guard against a
+notification that never arrives — a listener connection that died without
+reporting it — so its default ceiling rises from 500ms to 5s, which is then the
+most such a wait can be late by, for a tenth of the reads. A listener is proven
+once, when it connects, and nothing sent on it afterwards: one that dies
+without the driver noticing (an idle connection dropped by a NAT or a load
+balancer) leaves every wait in that process on the 5s guard until the
+connection is seen to fail — and a connection that only listens sends
+nothing, so with no TCP keepalive on it that can be the rest of the process's
+life. Waits stay correct, each up to 5s late. That includes a
+handler's `ctx.wait`, which takes no `max_poll_ms` / `maxPollMs` to name another
+ceiling with; the client's `wait` and `call` do. The watch reports
+whether it is covered (`live`), and the longer nap is taken only on that word:
+
+- **Live means shown to deliver, not subscribed.** A LISTEN that was accepted
+  proves nothing: a pooler in transaction mode takes it and hands the
+  notifications to nobody, and every wait would then be up to 5s late instead
+  of 500ms. Each new listener is therefore sent one notification from another
+  connection, on a channel of its own — **`cairnq_probe`**, payload
+  `probe:<uuid>` — and the push counts as live once the listener has handed
+  it back. One that never does stays on the 500ms ceiling for its lifetime.
+  The probe stays off `cairnq_done` because every payload there is a task id
+  to whoever listens: other SDK versions, and a consumer's own `LISTEN`. A
+  store ignores a probe that is not the one it is waiting for, which is what
+  another store's is.
+- A ceiling the caller names is used as is, pushed or not.
+- The listener must have been up before the status read as well as after it: one
+  that came up mid-read may have missed the completion the read did not see
+  either. A listener that drops marks every open watch, so the first wake after
+  a reconnect returns at once and the status is read again.
+- A wait that follows a key keeps the 500ms ceiling. `cairnq_done` announces a
+  task finishing, not a key being repointed: after a `replace` of a running
+  task the key already names the new task while the old one is still winding
+  down, and only the poll finds that out.
+- A watch with no push behind it (SQLite, an executor that cannot LISTEN, a
+  custom store that does not say otherwise) is never `live`.
 
 Retries carry **exponential backoff with equal jitter**: the window is
 `min(cap, base * 2^(attempt-1))` and a failed attempt is requeued uniformly in

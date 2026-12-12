@@ -5,7 +5,6 @@ from typing import Any, TypeVar, overload
 from ._wait import (
     DEFAULT_POLL_MS,
     DEFAULT_WAIT_TIMEOUT_MS,
-    MAX_POLL_MS,
     poll_wait,
     poll_wait_by_key,
 )
@@ -285,7 +284,7 @@ class CairnQ:
         *,
         timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
         poll_ms: int = DEFAULT_POLL_MS,
-        max_poll_ms: int = MAX_POLL_MS,
+        max_poll_ms: int | None = None,
     ) -> Task:
         """Wait for a task to finish. Returns the terminal Task (any status);
         raises TaskTimeout without stopping the task, so `wait(err.task_id)` picks
@@ -294,7 +293,9 @@ class CairnQ:
 
         `poll_ms` is the first poll interval; it backs off towards `max_poll_ms`,
         which is worth raising for a task known to take minutes (fewer reads) or
-        lowering when completion-detection latency matters."""
+        lowering when completion-detection latency matters. Left as None it is
+        500, or 5000 while the store is pushing the task's completion (Postgres
+        with LISTEN up) and the poll only guards against a lost push."""
         return await poll_wait(
             self._store,
             task_id if isinstance(task_id, str) else task_id.id,
@@ -310,7 +311,7 @@ class CairnQ:
         *,
         timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
         poll_ms: int = DEFAULT_POLL_MS,
-        max_poll_ms: int = MAX_POLL_MS,
+        max_poll_ms: int | None = None,
     ) -> Task:
         """Wait for whatever task the `key` currently points at — the
         cross-process form of picking a wait back up, when the id was never in
@@ -329,7 +330,7 @@ class CairnQ:
         *,
         timeout_ms: int = ...,
         poll_ms: int = ...,
-        max_poll_ms: int = ...,
+        max_poll_ms: int | None = ...,
         **submit_kwargs: Any,
     ) -> _R: ...
 
@@ -341,7 +342,7 @@ class CairnQ:
         *,
         timeout_ms: int = ...,
         poll_ms: int = ...,
-        max_poll_ms: int = ...,
+        max_poll_ms: int | None = ...,
         **submit_kwargs: Any,
     ) -> Any: ...
 
@@ -353,7 +354,7 @@ class CairnQ:
         timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
         cancel_on_timeout: bool = False,
         poll_ms: int = DEFAULT_POLL_MS,
-        max_poll_ms: int = MAX_POLL_MS,
+        max_poll_ms: int | None = None,
         **submit_kwargs: Any,
     ) -> Any:
         """submit + wait. Returns the result on success; raises TaskFailed /
