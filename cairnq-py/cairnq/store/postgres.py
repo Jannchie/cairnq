@@ -292,10 +292,17 @@ class PostgresStore(TaskStore):
         )
 
     async def _apply_migrations(self, executor: PgExecutor) -> None:
-        await executor.execute(
-            "create table if not exists cairnq_migrations "
-            "(name text primary key, applied_at_ms bigint not null)"
-        )
+        # Under the cold-start lock: `create table if not exists` is not safe to
+        # race, and processes starting together on an empty database do race it
+        # — the loser fails on the catalog's unique index and its connect()
+        # raises. The table lock below cannot cover this; it is a lock on this
+        # very table.
+        async with executor.transaction() as session:
+            await session.execute(self._sql["lock_migrations"])
+            await session.execute(
+                "create table if not exists cairnq_migrations "
+                "(name text primary key, applied_at_ms bigint not null)"
+            )
         for name, sql in load_migrations("postgres"):
             # Check and apply inside one transaction, with the table lock taken
             # up front: two processes cold-starting together would otherwise both

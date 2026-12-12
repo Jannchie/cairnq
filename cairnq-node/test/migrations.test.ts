@@ -56,7 +56,9 @@ describe("migrations", () => {
     expect(names.has("cairnq_tasks_queue_completed_idx")).toBe(true);
     // 0010 removed it: 0007's (status, completed_at_ms) contains it.
     expect(names.has("cairnq_tasks_status_idx")).toBe(false);
-    expect(meta(path, "schema_version")).toBe("10");
+    // 0011: the referencing side of the key table's foreign key.
+    expect(names.has("cairnq_task_keys_task_idx")).toBe(true);
+    expect(meta(path, "schema_version")).toBe("11");
   });
 
   it("upgrades a database left at an older migration", async () => {
@@ -84,7 +86,8 @@ describe("migrations", () => {
       expect(indexNames(path).has("cairnq_tasks_lease_idx")).toBe(true);
       expect(indexNames(path).has("cairnq_tasks_claim_name_idx")).toBe(true);
       expect(indexNames(path).has("cairnq_tasks_queue_completed_idx")).toBe(true);
-      expect(meta(path, "schema_version")).toBe("10");
+      expect(indexNames(path).has("cairnq_task_keys_task_idx")).toBe(true);
+      expect(meta(path, "schema_version")).toBe("11");
       const task = await client.submit("job", { v: 1 });
       expect((await client.get(task.id))?.payload).toEqual({ v: 1 });
     } finally {

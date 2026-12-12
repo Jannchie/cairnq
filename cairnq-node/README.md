@@ -36,7 +36,7 @@ import { TaskFailed, TaskTimeout } from "cairnq";
 try {
   const result = await tasks.call("summary.create", { text }, { timeoutMs: 10_000 });
 } catch (err) {
-  if (err instanceof TaskFailed) log(err.code, err.message, err.retryable); // envelope fields
+  if (err instanceof TaskFailed) log(err.taskId, err.code, err.message, err.retryable); // envelope fields
   else if (err instanceof TaskTimeout) {
     // The task keeps running — resume the wait instead of submitting again.
     const result = await tasks.wait(err.taskId, { timeoutMs: 60_000 });
@@ -73,7 +73,8 @@ const worker = Worker.sqlite("tasks.db", {
   concurrency: 4,          // handler calls at once (a batch call counts as one)
   retryBackoffMs: 1_000,   // window doubles per attempt, capped at retryBackoffMaxMs (30s),
                            // jittered over its upper half; 0 disables
-  onError: (err, info) => log.warn({ err, ...info }), // claims/writes the loop survived
+  onError: (err, info) => log.warn({ err, ...info }), // claims/writes the loop survived,
+                                                      // and idle Postgres connections lost
 });
 
 // Nothing else deletes rows, so give the client a retention cutoff — it sweeps

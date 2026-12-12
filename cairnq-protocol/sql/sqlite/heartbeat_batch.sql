@@ -19,11 +19,21 @@
 -- once a minute per connection (see "Planner statistics" in PROTOCOL.md), so this
 -- is a warm-up window rather than a standing cost — but the statement it replaced
 -- had no such dependency, which is why it is called out here.
--- params: ids (JSON array text), worker_id, now_ms, lease_until_ms
+--
+-- Ownership is (running, worker_id, attempt), per row, as in heartbeat.sql —
+-- which is why the attempts travel as an array parallel to the ids: one call can
+-- hold tasks on different attempts. The pairing is a second, filtering term so
+-- that the id list above it keeps driving the primary-key lookups. Without
+-- :attempts every row is checked for (running, worker_id) alone.
+-- params: ids (JSON array text), worker_id, now_ms, lease_until_ms,
+--         attempts (JSON array text, optional, parallel to ids)
 update cairnq_tasks
 set lease_until_ms = :lease_until_ms, updated_at_ms = :now_ms
 where id in (select value from json_each(:ids))
   and status = 'running'
   and worker_id = :worker_id
-  and lease_until_ms > :now_ms
+  and (:attempts is null
+       or (id, attempt) in (select held.value, fence.value
+                            from json_each(:ids) as held
+                            join json_each(:attempts) as fence on fence.key = held.key))
 returning id, cancel_requested_at_ms;
