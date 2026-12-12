@@ -241,7 +241,10 @@ class _ClaimPlanner:
         free: int,
         claim: Callable[[list[str] | None, int], Awaitable[list[Task]]],
         heads: Callable[[list[str]], Awaitable[dict[str, int]]],
-        split: Callable[[list[Task]], list[tuple["_Registration | None", list[Task]]]],
+        split: Callable[
+            [list[Task], "dict[str, _Registration]"],
+            list[tuple["_Registration | None", list[Task]]],
+        ],
     ) -> list[tuple[_ClaimSource, list[tuple["_Registration | None", list[Task]]]]]:
         """Draw up to `free` handler calls from one claim transaction.
 
