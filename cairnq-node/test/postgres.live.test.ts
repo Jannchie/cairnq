@@ -229,6 +229,10 @@ suite("postgres live", () => {
     worker.task("ping", () => ({ pong: true }));
     const result = await worker.background(async () => {
       expect(await client.call("ping", {}, { timeoutMs: 8_000 })).toEqual({ pong: true });
+      // The call returning is not the worker being idle: it claims once more
+      // as soon as a call ends, and a connection killed inside that claim
+      // reports as phase `claim`. Give that claim time to come back empty.
+      await sleep(300);
       // The worker's idle pooled connections and its LISTEN connection.
       await admin.query(
         "select pg_terminate_backend(pid) from pg_stat_activity " +
