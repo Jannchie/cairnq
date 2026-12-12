@@ -78,7 +78,16 @@ export const summarize = defineTask<{ text: string }, { summary: string }>("summ
 
 worker.task(summarize, async (ctx, payload) => ({ summary: await run(payload.text) }));
 const { summary } = await tasks.call(summarize, { text }); // typed result, no cast
+
+// without the throw: submit() and wait() carry the types, `status` narrows the task
+const done = await tasks.wait(await tasks.submit(summarize, { text }));
+if (done.status === "succeeded") use(done.result.summary);
+else if (done.status === "failed") log(done.error.code, done.error.message); // ErrorEnvelope
 ```
+
+`Task<P, R>` types `payload` and `result`; `result` is `R` only when `status` is
+`"succeeded"`, and `error` is an `ErrorEnvelope` when it is `"failed"`. Reading by
+id or key, name the types yourself: `tasks.get<In, Out>(id)`.
 
 Opt-in: every API still accepts a plain name string (cross-language callers use it).
 

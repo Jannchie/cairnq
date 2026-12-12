@@ -321,7 +321,10 @@ export type FailReason = string | Error | TaskError | Record<string, unknown>;
  * `item.fail("no source records", { retryable: false })` is the shape the real
  * code wants. A TaskError carries its own retryability and wins over the option;
  * everything else takes the caller's. A ready envelope passes through, which is
- * how the worker hands in the ones it composes itself.
+ * how the worker hands in the ones it composes itself — with any field it left
+ * out filled in as a bare reason's would be, so what is recorded is always a
+ * whole envelope: `ctx.fail({ code: "no_source" })` must not leave a failed
+ * task whose `error.message` is missing.
  */
 export function asEnvelope(
   error: FailReason,
@@ -329,7 +332,10 @@ export function asEnvelope(
 ): [Record<string, unknown>, boolean] {
   if (error instanceof TaskError) return [error.envelope(), error.retryable];
   if (error instanceof Error) return [exceptionEnvelope(error, retryable), retryable];
-  if (typeof error === "object" && error !== null) return [error, retryable];
+  if (typeof error === "object" && error !== null) {
+    const given = Object.fromEntries(Object.entries(error).filter(([, v]) => v != null));
+    return [{ ...new TaskError("task failed", { retryable }).envelope(), ...given }, retryable];
+  }
   // A bare reason is a TaskError in everything but the throwing, so let
   // TaskError own its own type/code defaults rather than restating them.
   return [new TaskError(String(error), { retryable }).envelope(), retryable];

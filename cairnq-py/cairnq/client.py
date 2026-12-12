@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypeVar, overload
 
 from ._wait import (
     DEFAULT_POLL_MS,
@@ -17,6 +17,11 @@ from .store.pg_executor import PgExecutor
 from .store.base import Conflict, TaskStore
 from .store.postgres import PostgresStore
 from .store.sqlite import SQLiteStore
+
+# A TaskDef's payload and result types, for the overloads that carry them from
+# the definition to the caller.
+_P = TypeVar("_P")
+_R = TypeVar("_R")
 
 
 class CairnQ:
@@ -242,7 +247,7 @@ class CairnQ:
 
     async def wait(
         self,
-        task_id: str,
+        task_id: str | Task,
         *,
         timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
         poll_ms: int = DEFAULT_POLL_MS,
@@ -251,13 +256,14 @@ class CairnQ:
         """Wait for a task to finish. Returns the terminal Task (any status);
         raises TaskTimeout without stopping the task, so `wait(err.task_id)` picks
         the same wait back up — from another process, or after a longer deadline.
+        Takes the id, or the task `submit` returned.
 
         `poll_ms` is the first poll interval; it backs off towards `max_poll_ms`,
         which is worth raising for a task known to take minutes (fewer reads) or
         lowering when completion-detection latency matters."""
         return await poll_wait(
             self._store,
-            task_id,
+            task_id if isinstance(task_id, str) else task_id.id,
             timeout_ms=timeout_ms,
             poll_ms=poll_ms,
             max_poll_ms=max_poll_ms,
@@ -280,10 +286,34 @@ class CairnQ:
             self._store, key, timeout_ms=timeout_ms, poll_ms=poll_ms, max_poll_ms=max_poll_ms
         )
 
+    @overload
+    async def call(
+        self,
+        name: TaskDef[_P, _R],
+        payload: _P | None = None,
+        *,
+        timeout_ms: int = ...,
+        poll_ms: int = ...,
+        max_poll_ms: int = ...,
+        **submit_kwargs: Any,
+    ) -> _R: ...
+
+    @overload
+    async def call(
+        self,
+        name: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout_ms: int = ...,
+        poll_ms: int = ...,
+        max_poll_ms: int = ...,
+        **submit_kwargs: Any,
+    ) -> Any: ...
+
     async def call(
         self,
         name: str | TaskDef[Any, Any],
-        payload: dict[str, Any] | None = None,
+        payload: Any = None,
         *,
         timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
         cancel_on_timeout: bool = False,
@@ -293,7 +323,8 @@ class CairnQ:
     ) -> Any:
         """submit + wait. Returns the result on success; raises TaskFailed /
         TaskCanceled / TaskTimeout otherwise. Accepts a name string or a TaskDef
-        (its name is used).
+        (its name is used); given a `TaskDef[P, R]`, a type checker holds the
+        payload to `P` and types the returned result as `R`.
 
         `timeout_ms` bounds the wait, not the task: on timeout the task runs
         on, and `wait(err.task_id)` — or `wait_by_key`, from a process that only

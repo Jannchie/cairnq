@@ -25,7 +25,15 @@ from .errors import (
     TaskFailed,
     TaskTimeout,
 )
-from .models import STATUSES, Task, TaskDef, TaskRef, TaskStatus, is_terminal_status
+from .models import (
+    STATUSES,
+    ErrorEnvelope,
+    Task,
+    TaskDef,
+    TaskRef,
+    TaskStatus,
+    is_terminal_status,
+)
 from .retention import Retention, RetentionRule
 from .store import Conflict, PostgresStore, SQLiteStore, TaskStore
 from .worker import Worker
@@ -44,6 +52,7 @@ __all__ = [
     "Task",
     "TaskDef",
     "TaskRef",
+    "ErrorEnvelope",
     "TaskStatus",
     "STATUSES",
     "is_terminal_status",
