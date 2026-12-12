@@ -48,7 +48,7 @@ Conflict = Literal["reuse", "reuse-succeeded", "reject", "replace"]
 CONFLICTS: tuple[Conflict, ...] = get_args(Conflict)
 
 
-def _reusable(conflict: Conflict, status: TaskStatus) -> bool:
+def _reusable(conflict: Conflict, status: TaskStatus, cancel_requested: bool = False) -> bool:
     """Whether a keyed submit's strategy accepts the task the key already points
     at.
 
@@ -58,11 +58,15 @@ def _reusable(conflict: Conflict, status: TaskStatus) -> bool:
     the key as free again, while `reuse-succeeded` reads a succeeded task as a
     cached result. Neither ever hands back a failed or canceled one, which would
     poison the key for every later submit (see PROTOCOL.md "Key conflict").
+
+    A running task whose cancellation has been requested is the same case one
+    step earlier: cancel wins over every outcome, so it can only end `canceled`,
+    and handing it back would give the caller a task that is already lost.
     """
     if conflict == "replace":
         return False
     if not is_terminal_status(status):
-        return True
+        return not cancel_requested
     return conflict == "reuse-succeeded" and status == "succeeded"
 
 SUPPORTED_PROTOCOL_MAJOR = 1
@@ -497,7 +501,8 @@ class TaskStore(ABC):
                 if rows:
                     if conflict == "reject":
                         raise AlreadyExists(key)
-                    if _reusable(conflict, rows[0]["status"]):
+                    doomed = rows[0]["cancel_requested_at_ms"] is not None
+                    if _reusable(conflict, rows[0]["status"], doomed):
                         return self._to_task(rows[0])
                     # The strategy declined the recorded task, so the key repoints
                     # to the fresh one inserted below. Cancel only what is still
@@ -521,7 +526,8 @@ class TaskStore(ABC):
         charges a caller for depth it does not add: a de-duplicated resubmit
         would block for `max_queue_wait_ms` and then raise QueueFull about a row
         it was never going to insert. So the key is looked up first, with the
-        status-only read.
+        status-only read — which carries the cancel request too, as a running
+        task that has one is not handed back and the submit inserts after all.
 
         It is a hint, not the decision: the transaction in `submit` re-reads
         under the key's lock and has the last word. If the task under the key
@@ -531,10 +537,11 @@ class TaskStore(ABC):
             return False
         if key is None or conflict == "replace":
             return True
-        current = await self.get_status_by_key(key)
-        if current is None:
+        rows = await self._fetch("get_status_by_key", {"key": key})
+        if not rows:
             return True
-        return conflict != "reject" and not _reusable(conflict, current.status)
+        doomed = rows[0]["cancel_requested_at_ms"] is not None
+        return conflict != "reject" and not _reusable(conflict, rows[0]["status"], doomed)
 
     async def get(self, task_id: str) -> Task | None:
         return self._one(await self._fetch("get", {"id": task_id}))

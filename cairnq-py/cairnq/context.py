@@ -331,6 +331,8 @@ class TaskContext:
 
     @explains_timeout
     async def wait(
-        self, task_id: str, *, timeout_ms: int = 30_000, poll_ms: int = DEFAULT_POLL_MS
+        self, task_id: str | Task, *, timeout_ms: int = 30_000, poll_ms: int = DEFAULT_POLL_MS
     ) -> Task:
-        return await poll_wait(self._store, task_id, timeout_ms=timeout_ms, poll_ms=poll_ms)
+        """Wait for a task — by id, or the task `submit` returned."""
+        waited = task_id if isinstance(task_id, str) else task_id.id
+        return await poll_wait(self._store, waited, timeout_ms=timeout_ms, poll_ms=poll_ms)

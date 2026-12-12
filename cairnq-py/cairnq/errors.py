@@ -4,6 +4,7 @@ at the SDK boundary."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from ._ids import now_ms
@@ -177,9 +178,9 @@ class TaskFailed(CairnQError):
     TaskTimeout — the handle for `get` or `retry`. It is None only on an error
     built from a bare envelope, with no task to name."""
 
-    def __init__(self, error: dict[str, Any] | None, task_id: str | None = None):
+    def __init__(self, error: Mapping[str, Any] | None, task_id: str | None = None):
         self.task_id = task_id
-        self.error = error or {}
+        self.error: Mapping[str, Any] = error or {}
         self.type = self.error.get("type", "TaskError")
         self.code = self.error.get("code", "task_error")
         self.message = self.error.get("message", "task failed")
@@ -327,14 +328,19 @@ def as_envelope(error: Any, retryable: bool) -> tuple[dict[str, Any], bool]:
     `item.fail("no source records", retryable=False)` is the shape the real code
     wants. A TaskError carries its own retryability and wins over the argument;
     everything else takes the caller's. A ready envelope passes through, which is
-    how the worker hands in the ones it composes itself.
+    how the worker hands in the ones it composes itself — with any field it left
+    out filled in as a bare reason's would be, so what is recorded is always a
+    whole envelope: `ctx.fail({"code": "no_source"})` must not leave a failed
+    task whose `error["message"]` is missing.
     """
     if isinstance(error, TaskError):
         return error.envelope(), error.retryable
     if isinstance(error, BaseException):
         return exception_envelope(error, retryable=retryable), retryable
     if isinstance(error, dict):
-        return error, retryable
+        given = {k: v for k, v in error.items() if v is not None}
+        whole = TaskError("task failed", retryable=retryable).envelope()
+        return {**whole, **given}, retryable
     # A bare reason is a TaskError in everything but the raising, so let
     # TaskError own its own `type`/`code` defaults rather than restating them.
     return TaskError(str(error), retryable=retryable).envelope(), retryable

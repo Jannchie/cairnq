@@ -78,7 +78,20 @@ worker.task(summarize, async (ctx, payload) => ({ summary: await llm.summarize(p
 
 // API — call() resolves to { summary: string }, no cast
 const { summary } = await tasks.call(summarize, { text });
+
+// or without the throw: submit() and wait() carry the same types, and checking
+// `status` narrows the task
+const done = await tasks.wait(await tasks.submit(summarize, { text }));
+if (done.status === "succeeded") use(done.result.summary);
+else if (done.status === "failed") log(done.error.code, done.error.message);
 ```
+
+`result` has the task's result type only once `status` is `"succeeded"` (it is
+`null` otherwise), and `error` is an `ErrorEnvelope` (`type` / `code` / `message` /
+`retryable` / `details`) once it is `"failed"`. A succeeded task can still carry
+the error of an attempt that failed before it, so `error` is nullable everywhere
+else. A task read by id or key has no definition to take its types from; name them
+at the call: `tasks.get<In, Out>(id)`, likewise `getByKey` / `wait` / `waitByKey`.
 
 ```python
 from cairnq import TaskDef
@@ -88,8 +101,11 @@ summarize = TaskDef[dict, dict]("summarize")     # one symbol, shared by both en
 @worker.task(summarize)
 async def handle(ctx, payload): ...
 
-result = await tasks.call(summarize, {"text": text})
+result = await tasks.call(summarize, {"text": text})   # a type checker reads the result type off the definition
 ```
+
+In Python `task.error` is the same `ErrorEnvelope`, as a `TypedDict`, and `wait`
+takes the task `submit` returned as well as an id.
 
 It's purely opt-in: every API still takes a plain name string, and a cross-language
 caller keeps using the string (only the name crosses the database).
@@ -311,7 +327,9 @@ idempotent using `task_id` or `key`.
 `succeeded` result instead is a cache, correct only when the key encodes the
 whole input, so it is spelled out as `conflict: "reuse-succeeded"`. Nothing ever
 hands back a `failed` task, which would poison the key until `purge`; use `retry`
-to re-run that same task.
+to re-run that same task. A running task whose cancellation has been requested
+is treated the same way — under a worker it can only end `canceled`, so the
+submit starts a new one.
 
 ## Storage: SQLite or Postgres
 
