@@ -78,7 +78,20 @@ worker.task(summarize, async (ctx, payload) => ({ summary: await llm.summarize(p
 
 // API — call() resolves to { summary: string }, no cast
 const { summary } = await tasks.call(summarize, { text });
+
+// or without the throw: submit() and wait() carry the same types, and checking
+// `status` narrows the task
+const done = await tasks.wait(await tasks.submit(summarize, { text }));
+if (done.status === "succeeded") use(done.result.summary);
+else if (done.status === "failed") log(done.error.code, done.error.message);
 ```
+
+`result` has the task's result type only once `status` is `"succeeded"` (it is
+`null` otherwise), and `error` is an `ErrorEnvelope` (`type` / `code` / `message` /
+`retryable` / `details`) once it is `"failed"`. A succeeded task can still carry
+the error of an attempt that failed before it, so `error` is nullable everywhere
+else. A task read by id or key has no definition to take its types from; name them
+at the call: `tasks.get<In, Out>(id)`, likewise `getByKey` / `wait` / `waitByKey`.
 
 ```python
 from cairnq import TaskDef
@@ -88,8 +101,11 @@ summarize = TaskDef[dict, dict]("summarize")     # one symbol, shared by both en
 @worker.task(summarize)
 async def handle(ctx, payload): ...
 
-result = await tasks.call(summarize, {"text": text})
+result = await tasks.call(summarize, {"text": text})   # a type checker reads the result type off the definition
 ```
+
+In Python `task.error` is the same `ErrorEnvelope`, as a `TypedDict`, and `wait`
+takes the task `submit` returned as well as an id.
 
 It's purely opt-in: every API still takes a plain name string, and a cross-language
 caller keeps using the string (only the name crosses the database).
@@ -141,7 +157,16 @@ default `concurrency=1`. Size `concurrency` for how much work you want running a
 once and `batch` for what the downstream API wants — they no longer trade against
 each other. Each name draws its own quota from one claim, so a big `batch` on one
 name never starts extra calls for another, and a name with a deep backlog cannot
-starve the others.
+starve the others at its priority.
+
+**`priority` holds across names.** A task with a higher `priority` is claimed
+before a lower one whenever the same worker could run either — also when the two
+names draw separately because they batch or share a `resource`, so a `query` at
+priority 10 does not take turns with a backlog of `ingest` at 0 for one GPU.
+Names at the same priority take turns, longest-waiting first. Priority orders
+what is claimed next; it does not interrupt a call that is already running, and
+a batch is filled from its own name — the task at 10 rides with the tasks next
+in line for that name, one call's worth.
 
 **A `resource` caps a scarce thing that one or several names contend for** — a
 GPU, an index that tolerates a single writer. The limit belongs to the thing, so
@@ -199,6 +224,11 @@ and a JSON protocol.
 - **A wait you can resume.** `wait`/`call` time out without stopping the task, and
   `wait(err.task_id)` — or `wait_by_key(key)` from a process that never held the
   id — picks the same wait back up instead of running the work again.
+- **Work that is only worth doing soon.** `expires_in_ms` on submit: a task no
+  worker started in time is never run and ends `failed` with code `expired`.
+  `cancel(id, if_queued=True)` cancels a task only if no worker has it, in one
+  statement — no read-then-cancel race. `call(..., cancel_on_timeout=True)`
+  cancels the task when the caller stops waiting.
 - **Key conflict strategies**: `reuse` (dedupe work in flight), `reuse-succeeded`
   (also serve a finished result as a cache), `reject`, `replace`.
 - **Lease-based claim** with heartbeat and automatic recovery — a crashed worker's
@@ -279,6 +309,24 @@ and a JSON protocol.
   producer that would rather shed load than wait. The limit is soft across
   several producers (see PROTOCOL.md).
 
+- **Knowing whether anyone is there to run a task.** A queued task looks the
+  same with no worker handling its name as with every such worker busy, so
+  workers report themselves — the queues they claim from, the names they
+  handle — and the client can ask:
+
+  ```python
+  await tasks.has_worker("embed", queue="gpu")   # is a running worker serving it?
+  await tasks.list_workers()                     # who is running, and what they serve
+  ```
+
+  A `wait` / `call` that times out on a task still queued asks for you:
+  `TaskTimeout.served_by` (`servedBy`) is how many running workers handle that
+  name on that queue, and the message says so — "no running worker reports a
+  handler" rather than a guess. A worker is listed from before its first claim
+  until it stops, or for 45 s after it dies; `presence_interval_ms` /
+  `presenceIntervalMs` on the worker tunes that, and 0 turns reporting off.
+  It is a diagnostic, not a lock: nothing about claiming depends on it.
+
 ### At-least-once, not exactly-once
 
 A worker can finish an external side effect and then crash before recording
@@ -293,7 +341,9 @@ idempotent using `task_id` or `key`.
 `succeeded` result instead is a cache, correct only when the key encodes the
 whole input, so it is spelled out as `conflict: "reuse-succeeded"`. Nothing ever
 hands back a `failed` task, which would poison the key until `purge`; use `retry`
-to re-run that same task.
+to re-run that same task. A running task whose cancellation has been requested
+is treated the same way — under a worker it can only end `canceled`, so the
+submit starts a new one.
 
 ## Storage: SQLite or Postgres
 
@@ -384,6 +434,14 @@ Migration `0009` is a gentler case of the same thing: it only *creates* an index
 and a partial one covering terminal rows only, so it builds over the smaller half
 of the table and no older SDK reads it. The lock still has to be held while it
 builds, so a large database wants the same window — just a shorter one.
+
+Migration `0014` is the larger case again: it builds four indexes over the
+whole table for `list`'s filters, **5 to 8s for a 1M-row, 430MB SQLite
+database** on the same disk — past the default busy timeout of 5s at that size,
+so a database of a million tasks or more wants the window too. On Postgres it
+replaces two indexes, and dropping an index locks the table against reads as
+well as writes until the migration commits. It also grows the database by about
+160 bytes a row.
 
 Small databases — the desktop app, the single-host service, anything under a few
 hundred thousand rows — need none of this. The rebuild is milliseconds and the

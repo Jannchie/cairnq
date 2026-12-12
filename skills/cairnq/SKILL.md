@@ -141,6 +141,13 @@ its own. An undeclared resource raises at registration rather than
 reading as unlimited. The gate is at claim, so blocked work stays `queued` and
 claimable by another worker — it never sits on a lease waiting its turn.
 
+`priority` (a submit option) holds across the names on a resource, and across
+batched names: the worker claims the highest-priority due task it could run,
+whichever name carries it; names at one priority take turns. It decides what is
+claimed next and never interrupts a running call — at capacity 1 a
+high-priority task still waits out the call in flight. A batch fills from its
+own name, so a high-priority task brings that name's next tasks along.
+
 **Per worker process, not per cluster.** Two replicas each declaring `{"gpu": 1}`
 run two calls against that GPU. For one GPU, run one worker process.
 
@@ -168,9 +175,24 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
 
 - **`submit`:** `key`, `queue` (`"default"`), `conflict` (`reuse` |
   `reuse-succeeded` | `reject` | `replace`), `maxAttempts` (3), `priority`,
-  `metadata`, `delayMs`.
+  `metadata`, `delayMs`, `expiresInMs` (a start deadline, counted from submit: a
+  task no worker started in time is never run and ends `failed` with
+  `code: "expired"`; a task already running is not interrupted, but one that
+  goes back to the queue past the deadline — a retry, a recovered lease — is
+  not started again).
+- **`cancel(id, {ifQueued: true})`** cancels only a task no worker has, in one
+  statement: a task back means it is `canceled` and no handler was running it; `null` means it
+  is running (left untouched), terminal or unknown. Use it instead of reading
+  the status and then cancelling.
+- **`call(..., {cancelOnTimeout: true})`** cancels the task when the wait times
+  out; `TaskTimeout` is still thrown and its `.task` is the task after the
+  cancel (`canceled`, or `running` with a cancel requested; a task that
+  settled just before the cancel is carried as it ended).
 - **`list`:** `status`, `queue`, `name`, `rootId`, `correlationId`, `limit` (100),
-  `offset`.
+  `beforeId`. Newest first. Page by passing the last task's id as `beforeId` /
+  `before_id` until a page comes back empty — not with `offset`, which still
+  works but reads everything it skips and repeats rows when tasks arrive between
+  two pages.
 - **`retry(id, {resetAttempt: true})`** restarts from attempt 0 rather than
   spending the remaining `maxAttempts` budget.
 - **`retention`** on the client sweeps terminal tasks on a schedule for as long
@@ -188,7 +210,8 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   the key is free and the next submit starts a new one. To serve a `succeeded`
   result as a cache — only safe when the key encodes the whole input — ask for
   `reuse-succeeded`. Nothing ever hands back a `failed` task; `retry` re-enqueues
-  that same task if that is what you mean.
+  that same task if that is what you mean. A running task with a cancel request
+  pending is not handed back either: under a worker it can only end `canceled`.
 - **Failing a task — pick retryable or not.** `TaskError(msg)` fails
   **permanently** (`retryable=False` by default, so deterministic bugs fail fast);
   `TaskError(msg, retryable=True)` retries with backoff up to `max_attempts`. Any
@@ -251,13 +274,26 @@ operational.
 
 `call` returns the result on success, otherwise raises/throws `TaskFailed` (read
 `.code` / `.message` / `.retryable` / `.details`; raw envelope on `.error`),
-`TaskCanceled`, or `TaskTimeout` — on which **the task keeps running**.
+`TaskCanceled`, or `TaskTimeout` — on which **the task keeps running** unless the
+call passed `cancelOnTimeout` / `cancel_on_timeout`. A result nobody will read
+after N ms should also carry `expiresInMs` / `expires_in_ms`, so a backlog does
+not spend workers on it.
 
 A timeout is a wait that ended, not work that was lost. Resume it with
 `wait(err.taskId)`, or `waitByKey(key)` from a process that never held the id —
 never by re-submitting under the key and hoping the conflict strategy hands the
 finished task back. `waitByKey` re-resolves the key on each poll, so it follows a
 `replace` onto the new task.
+
+A timeout on a task still `queued` says whether anyone was there to run it:
+`err.servedBy` / `err.served_by` is the number of running workers that report a
+handler for that name on that queue. 0 means start a worker (or fix its queue,
+its handler name, or the database it points at); anything else means the workers
+are busy. Ask ahead of time with `hasWorker(name, {queue})` /
+`has_worker(name, queue=...)`, or list them with `listWorkers()`. Workers report
+every `presenceIntervalMs` (15 s; 0 turns it off), so one that was killed stays
+listed for up to 45 s, and one on an older SDK is never listed — treat the
+answer as a diagnostic, not as a guard to branch on before submitting.
 
 ## Typed tasks (optional, worth it as task types grow)
 
@@ -270,10 +306,22 @@ import { defineTask } from "cairnq";
 export const summarize = defineTask<{ text: string }, { summary: string }>("summarize");
 worker.task(summarize, async (ctx, p) => ({ summary: await llm(p.text) }));
 const { summary } = await tasks.call(summarize, { text });   // typed, no cast
+
+// non-throwing: submit + wait keep the types, `status` narrows result / error
+const done = await tasks.wait(await tasks.submit(summarize, { text }));
+if (done.status === "succeeded") use(done.result.summary);
+else if (done.status === "failed") log(done.error.code);       // ErrorEnvelope
 ```
 
+`result` is typed only under `status === "succeeded"` (else `null`); `error` is an
+`ErrorEnvelope` under `"failed"` and nullable otherwise — a task that succeeded on
+a later attempt keeps the earlier attempt's error. By id or key there is no
+definition to infer from: `tasks.get<In, Out>(id)` (same for `getByKey` / `wait` /
+`waitByKey`).
+
 Python: `TaskDef[dict, dict]("summarize")`, passed the same way to `@worker.task(…)`
-and `call(…)`. Opt-in — every API still takes a plain name string, which is what a
+and `call(…)`, whose return a type checker reads off the definition; `task.error`
+is the `ErrorEnvelope` `TypedDict`, and `wait` takes a task or an id. Opt-in — every API still takes a plain name string, which is what a
 cross-language caller uses.
 
 ## Reference

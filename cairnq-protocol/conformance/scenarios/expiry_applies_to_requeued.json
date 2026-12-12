@@ -1,0 +1,13 @@
+{
+  "name": "expiry_applies_to_requeued",
+  "description": "A task waiting for a retry is queued again, so its deadline applies again: past it, the retry is not delivered and the task fails as expired",
+  "steps": [
+    { "op": "submit", "args": { "name": "job", "payload": {}, "expires_in_ms": 400, "max_attempts": 3 }, "save": "t" },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c", "expect": { "length": 1 } },
+    { "op": "fail", "args": { "id": "$t.id", "worker_id": "w1", "error": { "type": "Boom", "code": "boom", "message": "x", "retryable": true }, "retryable": true }, "save": "f", "expect": { "equals": { "status": "queued" } } },
+    { "op": "sleep", "args": { "ms": 700 } },
+    { "op": "claim", "args": { "queues": ["default"], "worker_id": "w1", "lease_ms": 5000 }, "save": "c2", "expect": { "length": 0 } },
+    { "op": "get", "args": { "id": "$t.id" }, "save": "g", "expect": { "equals": { "status": "failed", "attempt": 1 } } },
+    { "op": "expect", "target": "$g.error", "equals": { "code": "expired" } }
+  ]
+}

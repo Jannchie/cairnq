@@ -101,7 +101,7 @@ export function taskRow(
     id: "t1", name: "n", queue: "default", status: "queued",
     payload: empty, metadata: empty, result: null, error: null,
     progress: null, message: null, attempt: 0, max_attempts: 3, priority: 0,
-    worker_id: null, lease_until_ms: null, run_at_ms: 0,
+    worker_id: null, lease_until_ms: null, run_at_ms: 0, expires_at_ms: null,
     cancel_requested_at_ms: null, parent_id: null, root_id: null,
     correlation_id: null, created_at_ms: 0, updated_at_ms: 0, completed_at_ms: 0,
     ...overrides,

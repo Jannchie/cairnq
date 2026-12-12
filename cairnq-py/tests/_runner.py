@@ -95,6 +95,7 @@ class Runner:
                 max_attempts=a.get("max_attempts", 3), priority=a.get("priority", 0),
                 metadata=a.get("metadata"),
                 delay_ms=a.get("run_at_delay_ms", 0),
+                expires_in_ms=a.get("expires_in_ms"),
             )
             # correlation_id is a store-level submit field: the public client
             # submit no longer carries the parent/root/correlation trio, which
@@ -117,9 +118,9 @@ class Runner:
         if op == "list":
             return await c.list(**a)
         if op == "cancel":
-            return await c.cancel(a["id"])
+            return await c.cancel(a["id"], if_queued=a.get("if_queued", False))
         if op == "cancel_by_key":
-            return await c.cancel_by_key(a["key"])
+            return await c.cancel_by_key(a["key"], if_queued=a.get("if_queued", False))
         if op == "retry":
             return await c.retry(a["id"], reset_attempt=a.get("reset_attempt", False))
         if op == "retry_by_key":
@@ -180,6 +181,17 @@ class Runner:
             return await c.stats(a.get("queue"))
         if op == "queue_depth":
             return await c.queue_depth(a["queue"], a["max_depth"])
+        if op == "worker_beat":
+            return await s.worker_beat(
+                worker_id=a["worker_id"], queues=a["queues"], names=a["names"],
+                ttl_ms=a["ttl_ms"],
+            )
+        if op == "worker_gone":
+            return await s.worker_gone(a.get("worker_id"))
+        if op == "list_workers":
+            return await c.list_workers()
+        if op == "has_worker":
+            return await c.has_worker(a["name"], queue=a.get("queue"))
         if op == "sleep":
             await asyncio.sleep(a["ms"] / 1000)
             return None

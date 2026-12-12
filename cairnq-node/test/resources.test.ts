@@ -17,7 +17,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { CairnQ, Worker } from "../src/index.js";
+import { CairnQ, SQLiteStore, Worker } from "../src/index.js";
 import type { Task } from "../src/index.js";
 import { allTerminal, freshDbPath, sleep, waitFor } from "./helpers.js";
 
@@ -274,6 +274,218 @@ describe("resources", () => {
     await drain(ids, worker);
 
     expect(Date.now() - started, "handover waited for the poll interval").toBeLessThan(1_000);
+  });
+
+  it("keeps a saturated resource from idling the slots above it", async () => {
+    // The configuration the README recommends for a GPU worker — more
+    // concurrency than the resource has capacity — with nothing submitted while
+    // it runs, so no store notification can paper over a missed wakeup. Each
+    // handover has to come from the release itself: at the default 500ms poll,
+    // waiting for the next poll instead makes 20 calls of 20ms take ten seconds.
+    const worker = Worker.sqlite(dbPath, { concurrency: 2, resources: { gpu: 1 } });
+    worker.task("render", { resource: "gpu" }, async () => {
+      await sleep(20);
+    });
+
+    const ids = await submitMany("render", 20);
+    const started = Date.now();
+    await worker.background(async () => {
+      await waitFor(() => allTerminal(client, ids), 15_000);
+    });
+
+    expect(Date.now() - started, "calls were paced by the poll interval").toBeLessThan(3_000);
+  });
+
+  it("alternates two names that share a capacity-1 resource", async () => {
+    // Regression: the order used to turn on every poll, including the ones that
+    // drew nothing. With a spare concurrency slot there is exactly one such poll
+    // per call (the resource is full), so the order turned twice per call and
+    // came back to where it started — `render` ran until its backlog was gone
+    // and `compare` did not run at all.
+    const worker = Worker.sqlite(dbPath, {
+      pollIntervalMs: 20,
+      concurrency: 2,
+      resources: { gpu: 1 },
+    });
+    const order: string[] = [];
+    for (const name of ["render", "compare"]) {
+      worker.task(name, { resource: "gpu" }, async () => {
+        order.push(name);
+        await sleep(10);
+      });
+    }
+
+    const ids = [...(await submitMany("render", 6)), ...(await submitMany("compare", 6))];
+    await drain(ids, worker);
+
+    expect(order).toEqual(Array.from({ length: 12 }, (_, i) => (i % 2 ? "compare" : "render")));
+  });
+
+  it("keeps the turn of a name that was passed over while others drew", async () => {
+    // The order is "longest without a draw first", not a cursor that moves
+    // whenever anything is drawn: `thumbnail` takes rows on polls where the GPU
+    // is full, and those draws must not use up `compare`'s turn at it.
+    const worker = Worker.sqlite(dbPath, {
+      pollIntervalMs: 20,
+      concurrency: 2,
+      resources: { gpu: 1 },
+    });
+    const order: string[] = [];
+    for (const name of ["render", "compare"]) {
+      worker.task(name, { resource: "gpu" }, async () => {
+        order.push(name);
+        await sleep(25);
+      });
+    }
+    worker.task("thumbnail", async () => {
+      await sleep(5);
+    });
+
+    const ids = [
+      ...(await submitMany("render", 5)),
+      ...(await submitMany("compare", 5)),
+      ...(await submitMany("thumbnail", 30)),
+    ];
+    await drain(ids, worker);
+
+    expect(order).toEqual(Array.from({ length: 10 }, (_, i) => (i % 2 ? "compare" : "render")));
+  });
+
+  it("opens no claim transaction for work behind a full resource", async () => {
+    // Every source is waiting on the GPU, so the queued row is not claimable by
+    // this worker and the read-only probe has to say so: a transaction per poll
+    // to draw nothing is a write lock taken on SQLite, and on Postgres a
+    // recover_leases plus one statement per name, for the whole of every call.
+    let sessions = 0;
+    class Counting extends SQLiteStore {
+      override async claimSession<T>(
+        input: Parameters<SQLiteStore["claimSession"]>[0],
+        plan: Parameters<SQLiteStore["claimSession"]>[1],
+      ): Promise<T | undefined> {
+        return super.claimSession(input, (claim, heads) => {
+          sessions++;
+          return plan(claim, heads);
+        }) as Promise<T | undefined>;
+      }
+    }
+    const worker = new Worker(new Counting(dbPath), ["default"], {
+      pollIntervalMs: 5,
+      concurrency: 2,
+      resources: { gpu: 1 },
+    });
+    worker.task("render", { resource: "gpu" }, async () => {
+      await sleep(150);
+    });
+
+    const ids = await submitMany("render", 2);
+    await drain(ids, worker);
+    await worker.close();
+
+    // One transaction per call, where every poll that found the resource full
+    // used to open another.
+    expect(sessions).toBe(2);
+  });
+
+  it("keeps the resource ceiling of a handler registered during a claim", async () => {
+    // Registering replaces the worker's draws. A claim that was in flight when
+    // that happened used to put its old draw back beside the new ones, and the
+    // old one knew nothing of the resource the name had just been given.
+    let live = 0;
+    let peak = 0;
+    const render = async (_ctx: unknown, payload: Record<string, unknown>) => {
+      // Claimed before the name had a resource, so it holds no unit of one.
+      if (payload.early) return;
+      peak = Math.max(peak, ++live);
+      await sleep(100);
+      live--;
+    };
+    let done = false;
+    class RegistersMidClaim extends SQLiteStore {
+      override async claimSession<T>(
+        input: Parameters<SQLiteStore["claimSession"]>[0],
+        plan: Parameters<SQLiteStore["claimSession"]>[1],
+      ): Promise<T | undefined> {
+        return super.claimSession(input, (claim, heads) =>
+          plan(async (names, limit) => {
+            const rows = await claim(names, limit);
+            if (rows.length && !done) {
+              done = true;
+              worker.task("render", { resource: "gpu" }, render);
+            }
+            return rows;
+          }, heads),
+        ) as Promise<T | undefined>;
+      }
+    }
+    const worker = new Worker(new RegistersMidClaim(dbPath), ["default"], {
+      pollIntervalMs: 10,
+      concurrency: 4,
+      resources: { gpu: 1 },
+    });
+    worker.task("render", render);
+
+    const ids = [(await client.submit("render", { early: true })).id];
+    await worker.background(async () => {
+      await waitFor(() => done, 5_000);
+      ids.push(...(await submitMany("render", 3)));
+      await waitFor(() => allTerminal(client, ids), 5_000);
+    });
+    await worker.close();
+
+    expect(peak).toBe(1);
+  });
+
+  it("runs what a claim took under the registration it was drawn with", async () => {
+    // The draw was sized for one batch of four on a resource with room for
+    // one call. Split by a registration made while it was in flight — the
+    // same name, no batch — its rows became four calls on that resource.
+    let live = 0;
+    let peak = 0;
+    const hold = async () => {
+      peak = Math.max(peak, ++live);
+      await sleep(100);
+      live--;
+    };
+    let done = false;
+    class RegistersMidClaim extends SQLiteStore {
+      override async claimSession<T>(
+        input: Parameters<SQLiteStore["claimSession"]>[0],
+        plan: Parameters<SQLiteStore["claimSession"]>[1],
+      ): Promise<T | undefined> {
+        return super.claimSession(input, (claim, heads) =>
+          plan(async (names, limit) => {
+            const rows = await claim(names, limit);
+            if (rows.length && !done) {
+              done = true;
+              worker.task("render", { resource: "gpu" }, hold);
+            }
+            return rows;
+          }, heads),
+        ) as Promise<T | undefined>;
+      }
+    }
+    const worker = new Worker(new RegistersMidClaim(dbPath), ["default"], {
+      pollIntervalMs: 10,
+      concurrency: 4,
+      resources: { gpu: 1 },
+    });
+    const batches: number[] = [];
+    worker.task("render", { batch: 4, resource: "gpu" }, async (items) => {
+      batches.push(items.length);
+      await hold();
+    });
+
+    const ids = await submitMany("render", 6);
+    await worker.background(async () => {
+      await waitFor(() => allTerminal(client, ids), 5_000);
+    });
+    await worker.close();
+
+    expect(await allTerminal(client, ids)).toBe(true);
+    // The four the first claim took ran as the batch they were drawn as; the
+    // two left went one at a time to the handler registered since.
+    expect(batches).toEqual([4]);
+    expect(peak).toBe(1);
   });
 
   it("rejects an undeclared resource at registration", () => {

@@ -138,6 +138,28 @@ describe("QueueDepthGate", () => {
     }
   });
 
+  it("gates a key whose running task has a cancel request pending", async () => {
+    // Such a task is not handed back — it is already lost — so the submit
+    // inserts, and an insert waits. Read from the status alone it looked like
+    // work in flight, and the new row went past a full queue unchecked.
+    const gated = CairnQ.sqlite(dbPath, { maxQueueDepth: 1, maxQueueWaitMs: 120 });
+    await gated.connect();
+    try {
+      const doomed = await gated.submit("job", {}, { key: "k" });
+      await client.store.claim({ queues: ["default"], workerId: "w1", leaseMs: 5_000 });
+      await client.cancel(doomed.id);
+      await gated.submit("job", {}); // the queue is full again
+
+      await expect(gated.submit("job", {}, { key: "k" })).rejects.toThrow(QueueFull);
+      await expect(
+        gated.submit("job", {}, { key: "k", conflict: "reuse-succeeded" }),
+      ).rejects.toThrow(QueueFull);
+      expect((await client.getByKey("k"))?.id).toBe(doomed.id);
+    } finally {
+      await gated.close();
+    }
+  });
+
   it("gates a key whose task is finished, unless its result is reused", async () => {
     // What skips the gate is the submit adding no row, not the key existing.
     // Under a finished task `reuse` inserts, and so does `reuse-succeeded`

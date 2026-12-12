@@ -40,7 +40,9 @@ the worker loop; returns an array), `heartbeat`, `heartbeat_batch`, `progress`,
 `succeed`, `complete`, `fail`. Control: `sleep` (`{ "ms": n }`), `expect`.
 
 `args` keys mirror the SDK call (e.g. `submit` takes `name`, `payload`, `key`,
-`queue`, `conflict`, `max_attempts`, `priority`, `correlation_id`; `claim` takes
+`queue`, `conflict`, `max_attempts`, `priority`, `correlation_id`,
+`run_at_delay_ms`, `expires_in_ms`; `cancel` / `cancel_by_key` take an optional
+`if_queued`; `claim` takes
 `queues`, `worker_id`, `lease_ms`, `limit`, `names`). Omitting `names` is not the
 same as passing `[]`: absent means no name filter, `[]` claims nothing.
 
@@ -49,6 +51,11 @@ a map, which a scenario cannot index by a saved id, so runners return the rows
 that came back as an array **in the order the ids were asked for** — a task that
 lost its lease is absent from it, making `length` read as "how many are still
 ours".
+
+Worker presence: `worker_beat` (`worker_id`, `queues`, `names`, `ttl_ms`; returns
+the worker's row), `worker_gone` (optional `worker_id`; returns an array of the
+ids removed), `list_workers` (returns an array of rows, oldest first) and
+`has_worker` (`name`, optional `queue`; returns a boolean).
 
 ### Expected errors
 

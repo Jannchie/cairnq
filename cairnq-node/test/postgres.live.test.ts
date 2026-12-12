@@ -35,7 +35,7 @@ suite("postgres live", () => {
     client = CairnQ.postgres(LIVE_DSN);
     await client.connect(); // applies migrations (idempotent)
     admin = new pg.Pool({ connectionString: LIVE_DSN });
-    await admin.query("truncate cairnq_tasks, cairnq_task_keys");
+    await admin.query("truncate cairnq_tasks, cairnq_task_keys, cairnq_workers");
   });
 
   afterEach(async () => {

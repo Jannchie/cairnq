@@ -5,6 +5,7 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
+from ._presence import WorkerInfo
 from .client import CairnQ
 from .context import TaskContext
 from .store.pg_executor import ListenUnavailable, PgExecutor, PgSession
@@ -25,7 +26,15 @@ from .errors import (
     TaskFailed,
     TaskTimeout,
 )
-from .models import STATUSES, Task, TaskDef, TaskRef, TaskStatus, is_terminal_status
+from .models import (
+    STATUSES,
+    ErrorEnvelope,
+    Task,
+    TaskDef,
+    TaskRef,
+    TaskStatus,
+    is_terminal_status,
+)
 from .retention import Retention, RetentionRule
 from .store import Conflict, PostgresStore, SQLiteStore, TaskStore
 from .sync_context import SyncTaskContext
@@ -41,11 +50,13 @@ except PackageNotFoundError:  # source tree without an install
 __all__ = [
     "CairnQ",
     "Worker",
+    "WorkerInfo",
     "TaskContext",
     "SyncTaskContext",
     "Task",
     "TaskDef",
     "TaskRef",
+    "ErrorEnvelope",
     "TaskStatus",
     "STATUSES",
     "is_terminal_status",

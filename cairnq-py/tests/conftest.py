@@ -108,7 +108,7 @@ async def backend(request, tmp_path, _pg_matrix_dsn):
 
         conn = await asyncpg.connect(_pg_matrix_dsn)
         try:
-            await conn.execute("truncate cairnq_tasks, cairnq_task_keys")
+            await conn.execute("truncate cairnq_tasks, cairnq_task_keys, cairnq_workers")
         finally:
             await conn.close()
         b = _Backend("postgres", _pg_matrix_dsn)

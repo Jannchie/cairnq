@@ -15,6 +15,10 @@
 -- partition work, so without this a worker claims a task it has no handler for
 -- and fails it permanently — two workers with different handler sets on one queue
 -- would destroy each other's tasks. An empty array claims nothing.
+--
+-- A queued task past its expires_at_ms is never claimed. expire_queued.sql has
+-- normally just turned it terminal in this same transaction; the filter below
+-- is what makes that a guarantee rather than a matter of timing.
 -- params: queues (text[]), names (text[] or null), worker_id, lease_ms, limit
 update cairnq_tasks t
 set
@@ -29,6 +33,7 @@ from (
       and queue = any(:queues::text[])
       and (:names::text[] is null or name = any(:names::text[]))
       and run_at_ms <= (extract(epoch from clock_timestamp()) * 1000)::bigint
+      and (expires_at_ms is null or expires_at_ms > (extract(epoch from clock_timestamp()) * 1000)::bigint)
     -- Ordered by when a task became DUE, not when it was created: see migration
     -- 0008 for why, for what it costs a mixed-version fleet, and for which of
     -- these four statements the index can serve without a sort.
