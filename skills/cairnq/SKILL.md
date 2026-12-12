@@ -169,7 +169,8 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   the status and then cancelling.
 - **`call(..., {cancelOnTimeout: true})`** cancels the task when the wait times
   out; `TaskTimeout` is still thrown and its `.task` is the task after the
-  cancel (`canceled`, or `running` with a cancel requested).
+  cancel (`canceled`, or `running` with a cancel requested; a task that
+  settled just before the cancel is carried as it ended).
 - **`list`:** `status`, `queue`, `name`, `rootId`, `correlationId`, `limit` (100),
   `offset`.
 - **`retry(id, {resetAttempt: true})`** restarts from attempt 0 rather than

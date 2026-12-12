@@ -600,7 +600,9 @@ export abstract class TaskStore {
           // worker is settling right now, which would read back as queued.
           // The depth gate let this submit through as a reuse; the row it
           // inserts takes the place of the one settled here, so the queue
-          // is no deeper for it.
+          // is no deeper for it — unless the resubmit names another queue,
+          // which then gets one row the gate did not see (the limit is
+          // soft; see QueueDepthGate).
           await fetch("expire_one", {
             id: existing[0].task_id,
             expired_error: EXPIRED_ERROR_JSON,

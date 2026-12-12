@@ -302,7 +302,8 @@ class CairnQ:
         `cancel_on_timeout` cancels the task instead, so work nobody is waiting
         for is not run: a task still queued ends `canceled`, one already running
         is asked to stop. TaskTimeout is raised either way, and its `task` is the
-        task as the cancel left it. With a `key`, this cancels the task the key
+        task as the cancel left it — or as it ended, if it settled just before
+        the cancel. With a `key`, this cancels the task the key
         resolved to — including one another caller's submit is sharing. See also
         `expires_in_ms`, which keeps a task from starting once it is too late to
         be useful."""
