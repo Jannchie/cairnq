@@ -102,6 +102,41 @@ async def test_does_not_purge_on_startup(backend):
     assert await client.get(done) is not None
 
 
+# ...but soon after. A whole interval before the first sweep — an hour, by
+# default — meant a process that never lived that long never swept at all.
+async def test_sweeps_soon_after_start_not_a_whole_interval_later(backend):
+    client = await backend.client()
+    done = await _finish_one(client)
+    sweeper = RetentionSweeper(
+        client.store,
+        Retention(older_than_ms=0, interval_ms=3_600_000, first_sweep_delay_ms=20),
+    )
+    sweeper.start()
+    try:
+        await _wait_for(lambda: _is_gone(client, done))
+        assert await client.get(done) is None
+    finally:
+        await sweeper.stop()
+
+
+async def test_applies_the_retention_rules_on_demand_through_the_handle(backend):
+    client = await backend.client(retention=0)
+    done = await _finish_one(client)
+    live = await client.submit("job", {})
+    # A cutoff of 0 means "finished before now", so step past the millisecond
+    # the task finished in. The handle's own sweeper is still half a minute from
+    # its first sweep, so what deletes the row is this call.
+    await asyncio.sleep(0.005)
+    assert await client.sweep() == 1
+    assert await client.get(done) is None
+    assert (await client.get(live.id)).status == "queued"
+
+    # Without rules there is nothing to apply, and saying so beats returning 0.
+    plain = await backend.client()
+    with pytest.raises(RuntimeError, match="retention"):
+        await plain.sweep()
+
+
 async def test_stops_on_close_without_leaving_a_purge_behind(backend):
     client = await backend.client()
     done = await _finish_one(client)
@@ -258,6 +293,33 @@ class _ScriptedStore:
 
 # Dialect-free: every one of these is about the drain loop's own bookkeeping,
 # which never reaches SQL.
+async def test_waits_about_half_a_minute_for_the_first_sweep(monkeypatch):
+    naps: list[float] = []
+
+    async def record(self, ms):
+        naps.append(ms)
+        await self._stop.wait()
+
+    monkeypatch.setattr(RetentionSweeper, "_sleep", record)
+
+    async def first_nap(**options) -> float:
+        sweeper = RetentionSweeper(_ScriptedStore(), Retention(older_than_ms=0, **options))
+        sweeper.start()
+        await asyncio.sleep(0)  # let the loop reach its first sleep
+        await sweeper.stop()
+        return naps[-1]
+
+    drawn = [await first_nap() for _ in range(20)]
+    assert all(15_000 <= nap <= 45_000 for nap in drawn)
+    # Jittered: replicas booted together must not all sweep in one second.
+    assert len(set(drawn)) > 1
+    # Never longer than the interval, and an explicit value is taken as given.
+    assert await first_nap(interval_ms=20) == 20
+    assert await first_nap(first_sweep_delay_ms=0) == 0
+    with pytest.raises(ValueError, match="first_sweep_delay_ms"):
+        Retention(older_than_ms=0, first_sweep_delay_ms=-1)
+
+
 async def test_drains_a_backlog_larger_than_one_statement():
     sweeper = RetentionSweeper(_ScriptedStore(DEFAULT_LIMIT, DEFAULT_LIMIT, 7), Retention(older_than_ms=0))
     assert await sweeper.sweep() == 2 * DEFAULT_LIMIT + 7
@@ -272,6 +334,103 @@ async def test_stops_promptly_after_an_on_demand_sweep():
     started_at = time.monotonic()
     await sweeper.stop()
     assert time.monotonic() - started_at < 1.0
+
+
+async def test_stop_waits_for_an_on_demand_sweep_and_cuts_it_short():
+    """close() stops the sweeper and then closes the store, on the promise
+    that no purge outlives it. stop() used to wait for the scheduled loop
+    only, so a sweep() somebody had called directly went on purging — into a
+    store that was closing, or already closed."""
+    release = asyncio.Event()
+    calls = 0
+
+    class _Slow:
+        async def purge(self, **_filters):
+            nonlocal calls
+            calls += 1
+            await release.wait()
+            # A full batch: there is more to delete, were it to go on.
+            return [f"t{calls}-{i}" for i in range(DEFAULT_LIMIT)]
+
+    sweeper = RetentionSweeper(_Slow(), Retention(older_than_ms=0, interval_ms=3_600_000))
+    sweep = asyncio.ensure_future(sweeper.sweep())
+    await asyncio.sleep(0)  # now inside its first purge
+    stop = asyncio.ensure_future(sweeper.stop())
+    await asyncio.sleep(0.02)
+    assert not stop.done(), "stop() returned with a purge still in flight"
+
+    release.set()
+    await asyncio.wait_for(stop, 2)
+    assert sweep.done()
+    assert sweep.result() == DEFAULT_LIMIT
+    assert calls == 1
+
+
+async def test_a_sweep_called_while_the_sweeper_is_stopping_purges_nothing():
+    """stop() waits for the sweeps in flight. One called while it is still
+    waiting would go on purging into the store its caller is about to close —
+    so it does not start, in either SDK."""
+    gate = asyncio.Event()
+    calls = 0
+
+    class Slow:
+        async def purge(self, **_kwargs):
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return []
+
+    sweeper = RetentionSweeper(Slow(), Retention(older_than_ms=0, interval_ms=3_600_000))  # type: ignore[arg-type]
+    first = asyncio.create_task(sweeper.sweep())
+    await asyncio.sleep(0.01)
+    stop = asyncio.create_task(sweeper.stop())
+    await asyncio.sleep(0.01)  # stop() is now waiting on `first`
+
+    assert await asyncio.wait_for(sweeper.sweep(), 1) == 0
+    assert calls == 1
+
+    gate.set()
+    await asyncio.wait_for(stop, 1)
+    await first
+    assert calls == 1
+
+
+async def test_a_stop_that_was_cancelled_does_not_leave_the_sweeper_stopped_for_good():
+    """`asyncio.wait_for(client.close(), ...)` timing out cancels stop() while
+    it waits. The stop mark stayed set from then on: every later sweep()
+    returned 0 without a purge, and a restarted loop ended on its first
+    check — retention off, with nothing to say so."""
+    gate = asyncio.Event()
+    calls = 0
+
+    class Slow:
+        async def purge(self, **_kwargs):
+            nonlocal calls
+            calls += 1
+            await gate.wait()
+            return []
+
+    sweeper = RetentionSweeper(
+        Slow(),  # type: ignore[arg-type]
+        Retention(older_than_ms=0, interval_ms=3_600_000, first_sweep_delay_ms=0),
+    )
+    first = asyncio.create_task(sweeper.sweep())
+    await asyncio.sleep(0.01)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(sweeper.stop(), 0.05)
+
+    gate.set()
+    assert await asyncio.wait_for(first, 1) == 0
+    await asyncio.sleep(0.01)  # the stop's own bookkeeping, now nobody awaits it
+    assert calls == 1
+
+    # On demand, and on the schedule again.
+    assert await asyncio.wait_for(sweeper.sweep(), 1) == 0
+    assert calls == 2
+    sweeper.start()
+    await asyncio.sleep(0.05)
+    assert calls == 3
+    await asyncio.wait_for(sweeper.stop(), 1)
 
 
 async def test_a_stopped_sweeper_still_drains_on_demand():

@@ -141,6 +141,23 @@ export class CairnQ {
     await this._store.close();
   }
 
+  /**
+   * Apply the `retention` rules now, in bounded batches, and return how many
+   * rows went — the scheduled sweep on demand: after a backfill, from a
+   * maintenance command, or at the end of a process too short-lived for the
+   * schedule to reach. Throws without `retention`: there are no rules to apply,
+   * and `purge` is the call for a one-off cutoff.
+   *
+   * `close()` ends a sweep in flight after its current statement, and that
+   * sweep resolves with what it had deleted. One called while the handle is
+   * closing deletes nothing: it resolves with 0, or rejects as any call on a
+   * closing store does.
+   */
+  async sweep(): Promise<number> {
+    if (!this.sweeper) throw new Error("sweep() applies the `retention` rules, and none are set");
+    return this.sweeper.sweep();
+  }
+
   /** Enqueue a task. With `maxQueueDepth` configured this blocks while the
    * target queue is at its limit, and raises QueueFull if it stays there for
    * `maxQueueWaitMs` — a soft limit across several producers. */
