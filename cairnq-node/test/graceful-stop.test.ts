@@ -228,8 +228,7 @@ describeBackends("graceful stop", (backend) => {
       const drawn = await claim(...args);
       if (drawn.length) {
         worker.stop({ graceMs: 0 });
-        // The grace timer is a macrotask; let it fire before the claim returns.
-        await sleep(5);
+        // Return in the same turn, before a zero-delay timer could fire.
       }
       return drawn;
     };

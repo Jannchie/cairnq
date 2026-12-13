@@ -276,6 +276,10 @@ and a JSON protocol.
   — unless it was submitted with `expires_in_ms` and that deadline has passed
   by the time it is returned: a start deadline holds for a returned task too,
   and it ends `expired` instead of running again.
+  In Python, `run()` and `background()` can return while canceled handlers
+  clean up on the host loop. `serve()` owns its loop and waits for async
+  cleanup after releasing tasks, up to another `max_run_ms` if configured
+  or indefinitely otherwise. Threads can also delay interpreter shutdown.
 - **Blocking work is handled.** The heartbeat shares the worker's event loop, so
   a handler that occupies it stops renewing its own lease — the task is recovered
   and redelivered, never lost. Python dispatches **sync handlers to a thread**,

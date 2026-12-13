@@ -62,7 +62,7 @@
         "task", "worker_id"
       ],
       "internal": [
-        "arm_grace", "attempt", "close_if_owned", "context", "deliveries", "fail_no_handler",
+        "arm_grace", "attempt", "close_if_owned", "context", "deliveries", "end_grace", "fail_no_handler",
         "idle", "install_signals", "loop", "outcome_of", "report", "run_call",
         "safe_fail", "safe_release", "settle_each", "sleep_or_stop", "start_heartbeat",
         "succeed_one"

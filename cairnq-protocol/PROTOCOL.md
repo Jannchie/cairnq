@@ -268,11 +268,13 @@ A worker **leases** a task rather than popping it:
   ceiling below — flagged lease-lost, its outcome discarded — and each task it
   had not settled itself is released. A task claimed by a poll that returns
   after the grace has ended is released without its handler being started.
-  The grace bounds when the tasks go back, not always when `run` returns: the
-  Python SDK cancels an abandoned async handler and waits for it to unwind, so
-  one that suppresses the cancellation holds `run` back until it ends (for up
-  to `max_run_ms` more where that is set). The TypeScript SDK has no handler
-  to cancel and returns at the grace.
+  The grace period controls when the worker releases unfinished tasks.
+  Python then cancels the async handlers. An embedded `run()` or
+  `background()` can return while cleanup continues on the host loop.
+  `serve()` owns its loop and waits for the canceled handlers to unwind
+  before closing it. This wait lasts up to another `max_run_ms` when set
+  and has no limit otherwise. The TypeScript worker signals the handlers
+  and can return while they are still unwinding.
   Without a grace period a stop waits for
   its handlers without limit, as before. A release that cannot be written
   falls back to what there was before it existed: the lease expires and

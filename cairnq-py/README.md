@@ -15,7 +15,7 @@ async def create_summary(ctx, payload):
     return {"summary": await llm.summarize(payload["text"])}
 
 worker.serve()                        # blocking entry point; Ctrl-C closes cleanly
-# Pass stop_grace_ms=20_000 to the worker to bound that shutdown: handlers see
+# Pass stop_grace_ms=20_000 to set the time before release. Handlers see
 # ctx.stopping, and tasks still running after 20s go back to the queue with
 # their attempt handed back instead of waiting out a lease.
 
@@ -92,6 +92,12 @@ as its type instead — `call(embed, Embed(text=text))`, or a variable annotated
 `Embed` — and both checkers type the call.
 
 ## Running it in production
+
+When the stop grace period ends, the worker releases unfinished tasks and
+cancels the async handlers. With `run()` or `background()`, keep the host loop
+alive for any cleanup that still needs to run. `serve()` waits for that cleanup
+before closing its loop, for up to another `max_run_ms` if set, or indefinitely
+otherwise.
 
 ```python
 worker = Worker.sqlite(
