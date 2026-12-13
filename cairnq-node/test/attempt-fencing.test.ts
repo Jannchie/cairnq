@@ -61,10 +61,14 @@ describeBackends("attempt fencing", (backend) => {
   });
 
   it("stops a handler left over from an earlier attempt from finishing the one this worker claimed again", async () => {
+    // A lease long enough that the second attempt keeps it on a slow machine:
+    // its beats come every 200ms and it is lost only after 600ms without one.
+    // At 150ms a stall of a tenth of a second lost it, and the attempt after
+    // that one is nobody's to finish here.
     const worker = backend.worker({
       pollIntervalMs: 20,
       concurrency: 2,
-      leaseMs: 150,
+      leaseMs: 600,
       onError: () => {},
     });
     // Heartbeats fail until the second attempt starts — a database that was
@@ -105,7 +109,8 @@ describeBackends("attempt fencing", (backend) => {
     expect(after.result).toEqual({ from: 2 });
     expect(contexts[0].lostLease).toBe(true);
     expect(contexts[1].lostLease).toBe(false);
-  });
+    // Longer than the waits inside, so that one of them is what fails.
+  }, 15_000);
 
   it("refuses a context's writes once its attempt has been replaced under the same worker id", async () => {
     const task = await client.submit("job", {});
