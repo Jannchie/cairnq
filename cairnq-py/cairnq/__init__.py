@@ -37,6 +37,7 @@ from .models import (
 )
 from .retention import Retention, RetentionRule
 from .store import Conflict, PostgresStore, SQLiteStore, TaskStore
+from .sync_context import SyncTaskContext
 from .worker import Worker
 
 # Read from the installed package metadata rather than repeated here: the version
@@ -51,6 +52,7 @@ __all__ = [
     "Worker",
     "WorkerInfo",
     "TaskContext",
+    "SyncTaskContext",
     "Task",
     "TaskDef",
     "TaskRef",
