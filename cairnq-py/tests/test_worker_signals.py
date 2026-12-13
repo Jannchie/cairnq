@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+from types import FrameType
 
 from cairnq import CairnQ, Worker
 
@@ -22,18 +23,32 @@ from cairnq import CairnQ, Worker
 async def test_background_leaves_the_host_signal_handlers_alone(db_path):
     loop = asyncio.get_running_loop()
     fired: list[int] = []
-    loop.add_signal_handler(signal.SIGTERM, lambda: fired.append(1))
+
+    def handler(sig: int, _frame: FrameType | None) -> None:
+        fired.append(sig)
+
+    if sys.platform == "win32":
+        previous = signal.signal(signal.SIGTERM, handler)
+    else:
+        loop.add_signal_handler(signal.SIGTERM, lambda: fired.append(1))
     try:
         worker = Worker.sqlite(db_path, poll_interval_ms=10)
         worker.task("job")(lambda ctx: {})
         async with worker.background():
             await asyncio.sleep(0.1)
 
-        os.kill(os.getpid(), signal.SIGTERM)
+        if sys.platform == "win32":
+            assert signal.getsignal(signal.SIGTERM) is handler
+            signal.raise_signal(signal.SIGTERM)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
         await asyncio.sleep(0.1)
         assert fired, "the worker replaced the host's SIGTERM handler and never restored it"
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        if sys.platform == "win32":
+            signal.signal(signal.SIGTERM, previous)
+        else:
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 def test_serve_still_stops_on_sigterm(tmp_path):
@@ -55,16 +70,23 @@ def test_serve_still_stops_on_sigterm(tmp_path):
     # the default disposition and tells us nothing. Running a task proves it.
     script = textwrap.dedent(
         f"""
+        import signal
+        import sys
         from cairnq import Worker
 
         worker = Worker.sqlite({db!r}, poll_interval_ms=10)
 
         @worker.task("job")
-        def job(ctx):
+        async def job(ctx):
             print("ready", flush=True)
+            if sys.platform == "win32":
+                signal.raise_signal(signal.SIGTERM)
             return {{}}
 
+        previous = signal.getsignal(signal.SIGTERM)
         worker.serve()
+        if sys.platform == "win32":
+            assert signal.getsignal(signal.SIGTERM) == previous
         print("stopped", flush=True)
         """
     )
@@ -74,7 +96,9 @@ def test_serve_still_stops_on_sigterm(tmp_path):
     try:
         assert proc.stdout is not None
         assert proc.stdout.readline().strip() == "ready"
-        proc.send_signal(signal.SIGTERM)
+        # Windows send_signal(SIGTERM) terminates the process unconditionally.
+        if sys.platform != "win32":
+            proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=10)
     except BaseException:
         proc.kill()

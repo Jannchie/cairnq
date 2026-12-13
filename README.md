@@ -286,6 +286,8 @@ and a JSON protocol.
   clean up on the host loop. `serve()` owns its loop and waits for async
   cleanup after releasing tasks, up to another `max_run_ms` if configured
   or indefinitely otherwise. Threads can also delay interpreter shutdown.
+  On Windows, use Ctrl+C or `stop()` for graceful shutdown.
+  Terminating a process externally with `SIGTERM` on Windows bypasses cleanup.
 - **Blocking work is handled.** The heartbeat shares the worker's event loop, so
   a handler that occupies it stops renewing its own lease — the task is recovered
   and redelivered, never lost. Python dispatches **sync handlers to a thread**,

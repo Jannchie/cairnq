@@ -8,6 +8,7 @@ import signal
 from collections import defaultdict
 from collections.abc import Awaitable
 from dataclasses import dataclass
+from types import FrameType
 from typing import Any, Callable, Literal
 
 from ._backoff import (
@@ -1493,12 +1494,16 @@ class Worker:
         """Take SIGINT/SIGTERM for the duration of serve(). Returns the undo."""
         loop = asyncio.get_running_loop()
         installed: list[signal.Signals] = []
+        previous: dict[signal.Signals, Any] = {}
 
         def remove() -> None:
             for sig in installed:
                 with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
                     loop.remove_signal_handler(sig)
             installed.clear()
+            for sig, old in previous.items():
+                signal.signal(sig, old)
+            previous.clear()
 
         def handle() -> None:
             # Stand down after the first signal, so a second Ctrl-C reaches
@@ -1506,12 +1511,20 @@ class Worker:
             remove()
             self.stop()
 
+        def forward(_sig: int, _frame: FrameType | None) -> None:
+            loop.call_soon_threadsafe(handle)
+
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(sig, handle)
                 installed.append(sig)
-            except (NotImplementedError, RuntimeError, ValueError):
-                pass  # not the main thread / unsupported platform
+            except NotImplementedError:
+                # Windows event loops lack add_signal_handler. Only serve()
+                # on the main thread can install process handlers directly.
+                with contextlib.suppress(RuntimeError, ValueError):
+                    previous[sig] = signal.signal(sig, forward) or signal.SIG_DFL
+            except (RuntimeError, ValueError):
+                pass  # not the main thread
         return remove
 
     @contextlib.asynccontextmanager

@@ -17,7 +17,8 @@ from cairnq.models import _JSON_COLUMNS, _MS_COLUMNS
 
 
 def _columns_of_type(sql_type: str) -> list[str]:
-    ddl = (find_protocol_root() / "migrations" / "postgres" / "0001_init.sql").read_text()
+    migration = find_protocol_root() / "migrations" / "postgres" / "0001_init.sql"
+    ddl = migration.read_text(encoding="utf-8")
     # Scoped to cairnq_tasks: cairnq_task_keys has *_ms columns of its own, and
     # they are not part of a Task row.
     table = re.search(

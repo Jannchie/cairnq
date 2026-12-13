@@ -20,7 +20,7 @@ from cairnq import CairnQ, Worker
 from cairnq._sql import find_protocol_root
 from cairnq.context import TaskContext
 
-SURFACE = json.loads((find_protocol_root() / "surface.json").read_text())
+SURFACE = json.loads((find_protocol_root() / "surface.json").read_text(encoding="utf-8"))
 CLASSES = {"CairnQ": CairnQ, "Worker": Worker, "TaskContext": TaskContext}
 
 
