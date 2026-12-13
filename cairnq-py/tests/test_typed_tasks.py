@@ -19,10 +19,43 @@ from typing import Any
 
 import pytest
 
-from cairnq import CairnQ, ErrorEnvelope, Task, TaskDef, TaskError, TaskFailed
+from cairnq import (
+    AlreadyExists,
+    CairnQ,
+    ErrorEnvelope,
+    Task,
+    TaskContext,
+    TaskDef,
+    TaskError,
+    TaskFailed,
+)
 from cairnq.errors import error_envelope
 
 ENVELOPE_FIELDS = {"type", "code", "message", "retryable", "details"}
+
+
+async def test_typed_reuse_requires_the_same_name(backend: Any) -> None:
+    client = await backend.client()
+    double = TaskDef[dict[str, int], int]("double")
+    first = await client.submit("other", {}, key="shared")
+    mismatch = "task with key 'shared' has name 'other', expected 'double'"
+    with pytest.raises(AlreadyExists, match=mismatch):
+        await client.submit(double, {"n": 1}, key="shared")
+    with pytest.raises(AlreadyExists):
+        await client.call(double, {"n": 1}, key="shared", timeout_ms=0)
+    assert (await client.submit("double", {}, key="shared")).id == first.id
+    worker = backend.worker(poll_interval_ms=20)
+
+    @worker.task("parent")
+    async def parent(ctx: TaskContext) -> bool:
+        with pytest.raises(AlreadyExists):
+            await ctx.submit(double, {"n": 2}, key="shared")
+        return True
+
+    async with worker.background():
+        assert await client.call("parent", {}, timeout_ms=5000, poll_ms=10)
+    new = await client.submit(double, {"n": 3}, key="shared", conflict="replace")
+    assert (await client.submit(double, {"n": 4}, key="shared")).id == new.id
 
 
 async def test_wait_takes_the_task_submit_returned_from_the_client_and_from_a_handler(backend):

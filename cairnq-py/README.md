@@ -83,7 +83,9 @@ if task.failed and task.error:
     log(task.error["code"], task.error["message"])   # ErrorEnvelope, a TypedDict
 ```
 
-Opt-in: every API still accepts a plain name string (cross-language callers use it).
+With a `TaskDef`, `submit`, `call` and `ctx.submit` raise `AlreadyExists` if
+`reuse` or `reuse-succeeded` would return a different task name. The error
+identifies the key and both names. Plain string calls still reuse by key alone.
 
 With a `TypedDict` payload type, pyright checks a dict literal against it. mypy
 does not use one argument to type another's literal and reports `Cannot infer

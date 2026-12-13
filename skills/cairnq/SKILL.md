@@ -221,6 +221,10 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   `reuse-succeeded`. Nothing ever hands back a `failed` task; `retry` re-enqueues
   that same task if that is what you mean. A running task with a cancel request
   pending is not handed back either: under a worker it can only end `canceled`.
+- **Use one task name per key when sharing definitions.** With a `TaskDef`,
+  `submit`, `call` and `ctx.submit` raise `AlreadyExists` if `reuse` or
+  `reuse-succeeded` would return another name. The error identifies the key
+  and both names. Plain string submissions still reuse by key alone.
 - **Failing a task — pick retryable or not.** `TaskError(msg)` fails
   **permanently** (`retryable=False` by default, so deterministic bugs fail fast);
   `TaskError(msg, retryable=True)` retries with backoff up to `max_attempts`. Any

@@ -188,6 +188,8 @@ export const DEFAULT_QUEUE = "default";
 
 export interface SubmitInput {
   name: string;
+  /** A TaskDef cannot describe the payload or result of a different name. */
+  requireSameName?: boolean;
   payload: unknown;
   queue?: string;
   key?: string | null;
@@ -638,7 +640,15 @@ export abstract class TaskStore {
         if (current) {
           if (conflict === "reject") throw new AlreadyExists(key);
           const doomed = current.cancel_requested_at_ms != null;
-          if (reusable(conflict, current.status as TaskStatus, doomed)) return this.toTask(current);
+          if (reusable(conflict, current.status as TaskStatus, doomed)) {
+            if (input.requireSameName && current.name !== input.name) {
+              throw new AlreadyExists(key, {
+                actual: String(current.name),
+                expected: input.name,
+              });
+            }
+            return this.toTask(current);
+          }
           // The strategy declined the recorded task, so the key repoints to the
           // fresh one inserted below. Cancel only what is still live: a terminal
           // task has nothing to stop, and cancelling it would rewrite a settled

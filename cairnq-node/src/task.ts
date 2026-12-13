@@ -21,6 +21,15 @@ export function defineTask<P = unknown, R = unknown>(name: string): TaskDef<P, R
   return { name };
 }
 
+/** Omission, null and undefined all select the store's default payload, {}. */
+type DefaultPayload = Record<never, never> | null | undefined;
+export type TaskArgs<P, Options> = [Extract<DefaultPayload, P>] extends [never]
+  ? [payload: NoInfer<P>, opts?: Options]
+  : [payload?: NoInfer<P>, opts?: Options];
+
+/** Keep strings in the same signature so a missing payload reports the arity. */
+export type TaskInput<P, R> = TaskDef<P, R> | ([unknown, unknown] extends [P, R] ? string : never);
+
 /** Resolve a name from either a plain string or a TaskDef. */
 export function taskName(task: string | TaskDef): string {
   return typeof task === "string" ? task : task.name;

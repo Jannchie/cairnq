@@ -93,6 +93,8 @@ async def test_a_task_started_in_time_finishes_after_its_deadline(backend):
         return {}
 
     async with worker.background():
+        # Connection setup must not consume the task's start deadline.
+        await client.call("probe", {}, poll_ms=10)
         task = await client.submit("slow", {}, expires_in_ms=500)
         await asyncio.wait_for(started.wait(), 5)
         await asyncio.sleep(0.6)
@@ -210,7 +212,12 @@ async def test_call_asks_a_running_handler_to_stop_on_timeout_when_asked(backend
             await asyncio.sleep(0.01)
         return {}
 
+    @worker.task("probe")
+    async def probe(ctx):
+        return {}
+
     async with worker.background():
+        await client.call("probe", {}, poll_ms=10)
         with pytest.raises(TaskTimeout) as timeout:
             await client.call("slow", {}, timeout_ms=200, poll_ms=10, cancel_on_timeout=True)
         task_id = timeout.value.task_id

@@ -110,6 +110,12 @@ takes the task `submit` returned as well as an id.
 It's purely opt-in: every API still takes a plain name string, and a cross-language
 caller keeps using the string (only the name crosses the database).
 
+In TypeScript, you can omit a definition's payload when its type accepts
+`{}`, `undefined` or `null`. The store uses `{}` for omitted and nullish payloads.
+In both SDKs, submitting a task definition with a key raises
+`AlreadyExists` if reuse would return a task with another name. String callers
+still reuse by key alone. Use the same payload and result schema for each name.
+
 ### Batch delivery (optional)
 
 When the work itself is batched — one embedding call over 256 texts rather than
