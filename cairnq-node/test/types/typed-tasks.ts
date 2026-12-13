@@ -33,6 +33,40 @@ declare const client: CairnQ;
 declare const ctx: TaskContext;
 
 export async function submitCarriesTheDefinition(): Promise<void> {
+  // @ts-expect-error the default {} does not contain text
+  await client.submit(embed);
+  // @ts-expect-error passing undefined also selects the default {}
+  await client.submit(embed, undefined, { key: "x" });
+  // @ts-expect-error child tasks require the same input
+  await ctx.submit(embed);
+  // @ts-expect-error call must supply text too
+  await client.call(embed);
+  const optional = defineTask<{ text?: string }, Out>("optional");
+  await client.submit(optional);
+  await client.call(optional, undefined, { timeoutMs: 100 });
+  await ctx.submit(optional);
+  await client.submit("untyped");
+  const absent = defineTask<undefined, Out>("absent");
+  const empty = defineTask<null, Out>("empty");
+  const maybe = defineTask<In | undefined, Out>("maybe");
+  const nullable = defineTask<In | null, Out>("nullable");
+  await client.submit(nullable);
+  await client.call(nullable, null);
+  await ctx.submit(absent);
+  await client.submit(absent);
+  await client.submit(empty);
+  await client.submit(maybe);
+  await client.submit(maybe, undefined, { key: "optional" });
+  await client.submit(maybe, { text: "present" });
+  await ctx.submit(maybe);
+  await ctx.submit(empty);
+  await client.call(absent);
+  await client.call(empty);
+  const result = await client.call(maybe);
+  assert<Equal<typeof result, Out>>();
+  // @ts-expect-error optional payloads still check explicit values
+  await client.submit(maybe, { text: 1 });
+
   const task = await client.submit(embed, { text: "hi" });
   assert<Equal<typeof task, Task<In, Out>>>();
   assert<Equal<typeof task.payload, In>>();
@@ -113,4 +147,6 @@ export async function callStillResolvesTheResult(): Promise<void> {
   assert<Equal<typeof out, Out>>();
   const untyped = await client.call("embed", {});
   assert<Equal<typeof untyped, unknown>>();
+  // @ts-expect-error the string name alone cannot promise an Out
+  await client.call<In, Out>("embed", { text: "hi" });
 }

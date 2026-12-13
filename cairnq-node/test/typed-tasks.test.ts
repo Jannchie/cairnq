@@ -12,7 +12,7 @@
 
 import { beforeEach, expect, it } from "vitest";
 
-import { type CairnQ, defineTask, TaskError } from "../src/index.js";
+import { AlreadyExists, type CairnQ, defineTask, TaskError } from "../src/index.js";
 import { describeBackends } from "./backends.js";
 
 let client: CairnQ;
@@ -22,6 +22,29 @@ const ENVELOPE_FIELDS = ["code", "details", "message", "retryable", "type"];
 describeBackends("typed tasks", (backend) => {
   beforeEach(async () => {
     client = await backend.client();
+  });
+
+  it("only reuses a task of the definition's own name", async () => {
+    const def = defineTask<{ n: number }, number>("double");
+    const opts = { key: "shared" };
+    const first = await client.submit("other", {}, opts);
+    const conflict = client.submit(def, { n: 1 }, opts);
+    await expect(conflict).rejects.toBeInstanceOf(AlreadyExists);
+    await expect(conflict).rejects.toThrow("task with key shared has name other, expected double");
+    await expect(
+      client.call(def, { n: 1 }, { ...opts, timeoutMs: 0 }),
+    ).rejects.toBeInstanceOf(AlreadyExists);
+    expect((await client.submit("double", {}, opts)).id).toBe(first.id);
+    const worker = backend.worker({ pollIntervalMs: 20 });
+    worker.task("parent", async (ctx) => {
+      await expect(ctx.submit(def, { n: 2 }, opts)).rejects.toBeInstanceOf(AlreadyExists);
+      return true;
+    });
+    await worker.background(async () => {
+      expect(await client.call("parent", {}, { timeoutMs: 5000, pollMs: 10 })).toBe(true);
+    });
+    const next = await client.submit(def, { n: 3 }, { ...opts, conflict: "replace" });
+    expect((await client.submit(def, { n: 4 }, opts)).id).toBe(next.id);
   });
 
   it("waits on the task submit returned, from the client and from a handler", async () => {

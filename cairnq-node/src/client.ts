@@ -12,7 +12,7 @@ import type {
   PurgeInput,
   TaskStore,
 } from "./store/base.js";
-import { type TaskDef, taskName } from "./task.js";
+import { type TaskArgs, type TaskDef, type TaskInput, taskName } from "./task.js";
 import { DEFAULT_WAIT_TIMEOUT_MS, type PollOptions, pollWait, pollWaitByKey } from "./wait.js";
 
 /** Per-task options a submit may carry. Everything else about a task — how it
@@ -161,14 +161,17 @@ export class CairnQ {
   /** Enqueue a task. With `maxQueueDepth` configured this blocks while the
    * target queue is at its limit, and raises QueueFull if it stays there for
    * `maxQueueWaitMs` — a soft limit across several producers. */
-  submit(name: string, payload?: unknown, opts?: SubmitOptions): Promise<Task>;
-  submit<P, R>(task: TaskDef<P, R>, payload?: P, opts?: SubmitOptions): Promise<Task<P, R>>;
+  submit<P = any, R = any>(
+    task: TaskInput<P, R>,
+    ...args: TaskArgs<P, SubmitOptions>
+  ): Promise<Task<P, R>>;
   submit(task: string | TaskDef, payload?: unknown, opts: SubmitOptions = {}): Promise<Task> {
     // Fields picked explicitly rather than spread, so the type is the truth:
     // store-level SubmitInput accepts more (parentId and friends, which
     // TaskContext.submit wires), and a spread would silently keep honoring them.
     return this._store.submit({
       name: taskName(task),
+      requireSameName: typeof task !== "string",
       payload,
       queue: opts.queue,
       key: opts.key,
@@ -332,11 +335,13 @@ export class CairnQ {
    * key — resumes the wait rather than starting the work over. Pass
    * `cancelOnTimeout` to cancel it instead, or `expiresInMs` to have it never
    * start once it is too late to be useful. */
-  async call(name: string, payload?: unknown, opts?: CallOptions): Promise<unknown>;
-  async call<P, R>(task: TaskDef<P, R>, payload?: P, opts?: CallOptions): Promise<R>;
+  async call<P = unknown, R = unknown>(
+    task: TaskInput<P, R>,
+    ...args: TaskArgs<P, CallOptions>
+  ): Promise<R>;
   async call(task: string | TaskDef, payload?: unknown, opts: CallOptions = {}): Promise<unknown> {
     const { timeoutMs, pollMs, maxPollMs, cancelOnTimeout, ...submit } = opts;
-    const created = await this.submit(taskName(task), payload, submit);
+    const created = await this.submit(task, payload, submit);
     let final: Task;
     try {
       final = await this.wait(created.id, { timeoutMs, pollMs, maxPollMs });
