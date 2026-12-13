@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from cairnq import LostLease
+from cairnq import CairnQ, LostLease, TaskContext, Worker
 
 from .helpers import all_terminal, wait_for
 
@@ -77,6 +79,40 @@ async def test_a_handler_that_outlasts_the_grace_period_has_its_task_released(
     assert seen.get("cancelled") is True
     with pytest.raises(LostLease):
         await ctx.progress(0.5)
+
+
+@pytest.mark.parametrize("raises", [False, True])
+async def test_abort_during_release_cannot_settle_the_task(
+    backend: Any, monkeypatch: pytest.MonkeyPatch, *, raises: bool
+) -> None:
+    client = await backend.client()
+    worker = backend.worker(stop_grace_ms=0)
+    started = asyncio.Event()
+    returned = asyncio.Event()
+    release = worker._store.release
+
+    async def slow_release(**kwargs: Any) -> Any:
+        await asyncio.wait_for(returned.wait(), 2)
+        await asyncio.sleep(0.1)
+        return await release(**kwargs)
+
+    monkeypatch.setattr(worker._store, "release", slow_release)
+
+    @worker.task("job")
+    async def job(ctx: TaskContext) -> str:
+        started.set()
+        await ctx.abort_event.wait()
+        returned.set()
+        if raises:
+            raise RuntimeError("aborted")
+        return "unfinished"
+
+    task = await client.submit("job", {}, max_attempts=1)
+    async with worker.background():
+        await asyncio.wait_for(started.wait(), 5)
+    row = await client.get(task.id)
+    assert row.status == "queued"
+    assert row.attempt == 0
 
 
 async def test_a_released_task_reaches_the_next_worker_with_its_attempts_intact(backend):
@@ -293,6 +329,68 @@ async def test_a_task_claimed_as_the_grace_ends_is_released_unstarted(
         assert task.worker_id is None
 
 
+def test_serve_finishes_async_cleanup_before_closing_its_loop(tmp_path: Path) -> None:
+    path = str(tmp_path / "serve.db")
+    worker = Worker.sqlite(path, stop_grace_ms=0)
+    cleaned = False
+
+    async def seed() -> str:
+        async with CairnQ.sqlite(path) as client:
+            return (await client.submit("job", {})).id
+
+    task_id = asyncio.run(seed())
+
+    @worker.task("job")
+    async def job(ctx: TaskContext) -> None:
+        nonlocal cleaned
+        try:
+            worker.stop()
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.05)
+            async with CairnQ.sqlite(path) as client:
+                task = await client.get(task_id)
+                cleaned = ctx.lost_lease and task is not None and task.status == "queued"
+
+    worker.serve()
+    assert cleaned
+
+
+async def test_grace_does_not_wait_for_handler_cleanup(backend: Any) -> None:
+    client = await backend.client()
+    worker = backend.worker()
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    finish = asyncio.Event()
+    ended = asyncio.Event()
+
+    @worker.task("job")
+    async def job(ctx: TaskContext) -> None:
+        started.set()
+        try:
+            await finish.wait()
+        finally:
+            cleaning.set()
+            await finish.wait()
+            ended.set()
+
+    task = await client.submit("job", {})
+    run = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        worker.stop(grace_ms=0)
+        await asyncio.wait_for(cleaning.wait(), 5)
+        done, _ = await asyncio.wait({run}, timeout=1)
+        assert run in done
+        assert (await client.get(task.id)).status == "queued"
+    finally:
+        finish.set()
+        worker.stop(grace_ms=0)
+        await run
+        await worker.close()
+    await asyncio.wait_for(ended.wait(), 2)
+
+
 async def test_cancelling_the_run_still_reaches_its_handlers(backend):
     # Waiting for the calls with a grace period in mind must not change what
     # cancelling the worker does: the first cancel ends the loop and waits,
@@ -340,7 +438,5 @@ async def test_a_stopped_worker_refuses_to_run_again(backend):
 
 
 def test_a_negative_stop_grace_is_rejected(tmp_path):
-    from cairnq import Worker
-
     with pytest.raises(ValueError, match="stop_grace_ms"):
         Worker.sqlite(str(tmp_path / "t.db"), stop_grace_ms=-1)

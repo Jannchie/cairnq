@@ -633,11 +633,15 @@ export class Worker {
     if (this.graceOver || (this.graceDeadline != null && this.graceDeadline <= deadline)) return;
     this.graceDeadline = deadline;
     if (this.graceTimer) clearTimeout(this.graceTimer);
-    this.graceTimer = setTimeout(() => {
-      this.graceOver = true;
-      for (const wake of this.graceWaiters) wake();
-      this.graceWaiters.clear();
-    }, wait);
+    this.graceTimer = setTimeout(() => this.endGrace(), wait);
+  }
+
+  private endGrace(): void {
+    if (this.graceTimer) clearTimeout(this.graceTimer);
+    this.graceTimer = null;
+    this.graceOver = true;
+    for (const wake of this.graceWaiters) wake();
+    this.graceWaiters.clear();
   }
 
   /** Close the underlying store connection. Call after run() returns. */
@@ -1101,6 +1105,9 @@ export class Worker {
    * lease recovery is NOT involved, so redelivery is immediate.
    */
   private async attempt(invoke: () => unknown, ctxs: TaskContext[]): Promise<unknown> {
+    // A claim can resume before the grace timer's callback gets its turn —
+    // always, for a zero grace — so the deadline is read here as well.
+    if (this.graceDeadline != null && Date.now() >= this.graceDeadline) this.endGrace();
     // A claim that returned after the grace period was already over: the
     // handler is not started at all, so no part of it runs for a task that
     // is about to be given back.

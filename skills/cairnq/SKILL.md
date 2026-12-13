@@ -250,7 +250,11 @@ Python exposes status checks as properties: `t.succeeded` / `.failed` /
   `ctx.stopping`, and what is still running when the grace ends is returned to
   the queue with its attempt handed back (a task returned after its
   `expires_in_ms` deadline is not run again: it ends `expired`). A stopped
-  worker cannot be run again — create a new one. A Python sync handler runs on a thread that cannot be
+  worker cannot be run again — create a new one. Python's `serve()` waits
+  for canceled async handlers to unwind after release, up to another
+  `max_run_ms` if set or indefinitely otherwise. Embedded `run()` and
+  `background()` can leave cleanup running on the host loop.
+  A Python sync handler runs on a thread that cannot be
   interrupted: its task is released on time, but the process exits only when
   the thread returns, so have it check `ctx.stopping`.
 - **Progress belongs to the attempt.** Anything returning a task to `queued` — a

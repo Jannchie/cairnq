@@ -631,8 +631,11 @@ class Worker:
         self._grace_changed = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._has_run = False
+        self._owns_loop = False
         # The contexts of each call in flight, by the asyncio task running it —
-        # what a stop whose grace ran out has to release.
+        # what a stop whose grace ran out has to release. The stop takes a
+        # call out as it does, so a call that no longer finds itself here has
+        # been given back and settles nothing (see `_abandon`).
         self._live: dict[asyncio.Task, list[TaskContext]] = {}
         # Calls dispatched whose coroutine has not taken its first step, so
         # `_live` does not know them yet. A stop whose grace period is
@@ -800,6 +803,10 @@ class Worker:
         returns. `grace_ms=0` releases everything at once, including a task
         claimed by a poll that was still in flight: its handler never starts.
 
+        After release, `run()` and `background()` can leave async cleanup on
+        the host loop. `serve()` waits for cleanup before closing its loop,
+        up to another `max_run_ms` if configured, otherwise without a limit.
+
         Calling it again can only shorten the wait, never extend it. A stopped
         worker does not run again."""
         grace = self._stop_grace_ms if grace_ms is None else grace_ms
@@ -836,9 +843,11 @@ class Worker:
             # someone else's process, where taking SIGINT/SIGTERM replaces the
             # host's own shutdown handler for good.
             remove_signal_handlers = self._install_signal_handlers()
+            self._owns_loop = True
             try:
                 await self.run(concurrency=concurrency)
             finally:
+                self._owns_loop = False
                 remove_signal_handlers()
                 await self._close_if_owned()
 
@@ -1061,7 +1070,10 @@ class Worker:
         produced it returned after the grace period was already over — has
         no contexts to find. It is cancelled first, which keeps its handler
         from ever starting, and its tasks are released like the others."""
-        ctxs = [ctx for call in calls for ctx in self._live.get(call, [])]
+        # Taken out of `_live` before abort_event wakes a handler: a call no
+        # longer there has been given back, and its return or exception must
+        # not settle the task behind a release that may still be in flight.
+        ctxs = [ctx for call in calls for ctx in self._live.pop(call, [])]
         for call in calls:
             tasks = self._unstarted.pop(call, None)
             if tasks is not None:
@@ -1203,6 +1215,8 @@ class Worker:
             try:
                 result = await self._attempt(lambda: _call(reg.fn, reg.is_async, *args), ctxs)
             except Exception as exc:
+                if asyncio.current_task() not in self._live:
+                    return
                 envelope, retryable = self._outcome_of(exc, tasks[0].name)
                 # A LostLease is about one task: the one whose write was
                 # refused, whose context is flagged by now. Recording anything
@@ -1221,6 +1235,8 @@ class Worker:
                 await self._settle_each(
                     left, lambda c: self._safe_fail(c, envelope, retryable=retryable)
                 )
+                return
+            if asyncio.current_task() not in self._live:
                 return
             # A batch handler's return maps task id -> result; a single-task
             # handler's return *is* the result. Anything else a batch returns is
@@ -1348,16 +1364,13 @@ class Worker:
         try:
             done, _ = await asyncio.wait({runner}, timeout=timeout)
         except asyncio.CancelledError:
-            # This call is being torn down from outside (the loop is closing).
-            # Pass it on to the handler, as an inline await would have — and,
-            # as an inline await would have, do not return before the handler
-            # has unwound: whoever cancelled the worker closes the store next,
-            # and the handler's own cleanup may still be writing through it.
-            # Bounded like the attempt itself, and a second cancellation ends
-            # the wait at once.
             runner.cancel()
             runner.add_done_callback(_consume_result)
-            await asyncio.wait({runner}, timeout=timeout)
+            # serve() owns the loop. Returning to asyncio.run now would
+            # cancel the handler a second time during its async cleanup.
+            # An embedded worker can leave cleanup on the host's loop.
+            if self._owns_loop or asyncio.current_task() in self._live:
+                await asyncio.wait({runner}, timeout=timeout)
             raise
         if done:
             if runner.cancelled():
