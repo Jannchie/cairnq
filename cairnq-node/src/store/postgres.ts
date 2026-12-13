@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { SchemaMismatch } from "../errors.js";
 import { loadMigrations, loadStatements } from "../sql.js";
 import {
@@ -17,6 +19,10 @@ import { createPoolExecutor } from "./pg-pool.js";
 // Notification channels, emitted by the 0003_notify trigger.
 const QUEUED_CHANNEL = "cairnq_queued";
 const DONE_CHANNEL = "cairnq_done";
+// Where a listener is sent the proof that it delivers (see provePush). A
+// channel of its own: everything on cairnq_done is a task id to whoever
+// listens there, other SDK versions and a consumer's own LISTEN included.
+const PROBE_CHANNEL = "cairnq_probe";
 
 // Backoff between attempts to (re)establish the LISTEN subscription after a
 // transient failure. Doubles per failure up to the cap; polling covers the gap.
@@ -101,7 +107,8 @@ export class PostgresStore extends TaskStore {
   private readonly statements: Record<string, string>;
 
   // ------------------------------------------------------- LISTEN/NOTIFY state
-  // The executor subscribes one dedicated connection to both channels (see
+  // The executor subscribes one dedicated connection to the trigger's two
+  // channels and the probe's (see
   // 0003_notify.sql and the claimWake/taskDoneWake contract on TaskStore).
   // Failure to establish or keep it silently degrades the store to the base
   // class's plain polling. Held as the unsubscribe function, not the connection:
@@ -118,6 +125,17 @@ export class PostgresStore extends TaskStore {
   private listenerRetryAt = 0;
   private listenerBackoffMs = LISTENER_RETRY_MS;
   // NB: these three are re-armed together by resetListenerState().
+  /**
+   * Whether the current listener has shown that it delivers — see provePush.
+   * A subscription that was accepted is not one that works: a pooler in
+   * transaction mode takes the LISTEN and hands the notifications to nobody.
+   * Wakes do not wait for this (a wake that never comes costs one poll), but
+   * `wait` trusts a live push with a ten times longer nap, and that it does
+   * only on proof.
+   */
+  private pushProven = false;
+  /** The payload the proof in flight is waiting to hear back. */
+  private pushProbe: string | null = null;
   /** Queues notified while nobody was waiting; consumed by the next claimWake
    * so a wake that lands between polls is not lost. */
   private readonly pendingQueues = new Set<string>();
@@ -417,7 +435,13 @@ export class PostgresStore extends TaskStore {
     if (!set) this.waiters.set(key, (set = new Set()));
     const peers = set;
     peers.add(mark);
+    const delivering = () => this.listenerReady() && this.pushProven;
     return {
+      // Asking also restarts a dropped listener, so a long wait that went back
+      // to the tighter schedule returns to this one when the push does.
+      get live() {
+        return delivering();
+      },
       wait: async (timeoutMs) => {
         // Without a live listener nothing was pushed, and a mark left by the
         // listener going away is not a reason to skip the sleep.
@@ -476,7 +500,7 @@ export class PostgresStore extends TaskStore {
       let stop: () => void;
       try {
         stop = await executor.listen(
-          [QUEUED_CHANNEL, DONE_CHANNEL],
+          [QUEUED_CHANNEL, DONE_CHANNEL, PROBE_CHANNEL],
           (channel, payload) => this.onNotification(channel, payload),
           // A dropped listener degrades to polling; the next wake reconnects.
           () => this.dropListener(),
@@ -507,6 +531,10 @@ export class PostgresStore extends TaskStore {
       for (const [key, set] of this.waiters) {
         if (key.startsWith("done:")) for (const w of [...set]) w();
       }
+      // Not awaited: the proof is a query on the pool, which may be a long
+      // time coming, and a listener that drops meanwhile reconnects only
+      // once this start-up has returned. It never rejects.
+      void this.provePush(executor);
     } catch {
       // Anything unexpected (e.g. `pg` failed to load): off for good rather
       // than a retry loop that cannot succeed.
@@ -516,7 +544,39 @@ export class PostgresStore extends TaskStore {
     }
   }
 
+  /**
+   * Have the new listener show that it delivers: send a notification through
+   * the executor — another connection — and count the push as proven once the
+   * listener hands that payload back. Sent from the listener's own connection
+   * it would prove nothing, since a pooler returns a session's own
+   * notifications along with the reply.
+   *
+   * There is no timeout to tune. A proof that never arrives leaves the push
+   * unproven for the life of this listener, and `wait` on the schedule it has
+   * without a push. Other stores on the channel hear a payload that is not
+   * the one they sent and ignore it.
+   */
+  private async provePush(executor: PgExecutor): Promise<void> {
+    const probe = `probe:${randomUUID()}`;
+    this.pushProven = false;
+    this.pushProbe = probe;
+    try {
+      await executor.query("select pg_notify($1, $2)", [PROBE_CHANNEL, probe]);
+    } catch {
+      // Unproven is the safe side: the tighter schedule stays.
+    }
+  }
+
   private onNotification(channel: string, payload: string | undefined): void {
+    if (channel === PROBE_CHANNEL) {
+      // Only the proof this listener is waiting for counts: another store's,
+      // or one sent to a listener this store has since replaced, does not.
+      if (payload != null && payload === this.pushProbe) {
+        this.pushProbe = null;
+        this.pushProven = this.listener !== null;
+      }
+      return;
+    }
     let key: string;
     if (channel === QUEUED_CHANNEL && payload) {
       // Buffered only for a queue someone waits on — see wakeableQueues.
@@ -535,6 +595,8 @@ export class PostgresStore extends TaskStore {
   private dropListener(): void {
     const stop = this.listener;
     this.listener = null;
+    this.pushProven = false;
+    this.pushProbe = null;
     stop?.();
     // Release everyone promptly; their fallback poll takes over.
     for (const set of [...this.waiters.values()]) for (const w of [...set]) w();

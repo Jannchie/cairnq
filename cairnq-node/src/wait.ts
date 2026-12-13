@@ -6,6 +6,13 @@ import type { DoneWatch, TaskStore } from "./store/base.js";
 export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 export const DEFAULT_POLL_MS = 100;
 export const MAX_POLL_MS = 500;
+/**
+ * The ceiling while the store is pushing the task's completion. The poll is
+ * then only a guard against a push that never arrives — a listener connection
+ * that died without saying so — and that is what this bounds: such a wait
+ * notices up to this late, in exchange for a tenth of the reads.
+ */
+export const PUSHED_MAX_POLL_MS = 5_000;
 const GROWTH = 1.5;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -14,9 +21,12 @@ export interface PollOptions {
   timeoutMs: number;
   /** The first poll interval (default 100). */
   pollMs?: number;
-  /** Ceiling the poll interval backs off to (default 500). Worth raising for a
-   * task known to take minutes — fewer reads — or lowering when shaving the
-   * average half-interval of completion-detection latency matters. */
+  /** Ceiling the poll interval backs off to. Left out, it is 500 — or 5000
+   * while a wait by id has the store pushing the task's completion (Postgres
+   * with LISTEN up), where a poll only guards against a lost push. Given, it is
+   * used as is, pushed or not: raise it for a task known to take minutes (fewer
+   * reads), lower it when shaving the average half-interval of
+   * completion-detection latency matters. */
   maxPollMs?: number;
 }
 
@@ -53,18 +63,29 @@ export function nextPollMs(current: number, maxMs: number): number {
  * notification by the time the loop gets round to waiting — so both callers
  * hand in a wake backed by a watch opened *before* the probe it follows (see
  * TaskStore.taskDoneWatch).
+ *
+ * `pushed` says whether that push is live right now. While it is, and the
+ * caller named no ceiling, the interval keeps growing past the usual one. Two
+ * schedules run side by side rather than one interval being stretched and
+ * clamped: a nap taken without the push is then exactly the nap this loop would
+ * have taken had the push never existed. And a nap is only a pushed one when
+ * the push was live before the probe as well as after it — a listener that came
+ * up mid-read may have missed the completion the read did not see either.
  */
 async function poll(
   probe: () => Promise<TaskRef | null>,
   read: () => Promise<Task | null>,
   wake: (ref: TaskRef | null, ms: number) => Promise<void>,
+  pushed: () => boolean,
   subject: string,
   key: string | null,
-  { timeoutMs, pollMs = DEFAULT_POLL_MS, maxPollMs = MAX_POLL_MS }: PollOptions,
+  { timeoutMs, pollMs = DEFAULT_POLL_MS, maxPollMs }: PollOptions,
 ): Promise<Task> {
   const deadline = nowMs() + timeoutMs;
   let interval = pollMs;
+  let pushedInterval = pollMs;
   for (;;) {
+    const covered = pushed();
     const ref = await probe();
     const remaining = deadline - nowMs();
     // The one full-read site: when the probe says finished, or on the timeout
@@ -73,8 +94,9 @@ async function poll(
     const task = ref && (isTerminal(ref) || remaining <= 0) ? await read() : null;
     if (task && isTerminal(task)) return task;
     if (remaining <= 0) throw new TaskTimeout(ref?.id ?? subject, { timeoutMs, task, key });
-    await wake(ref, Math.min(interval, remaining));
-    interval = nextPollMs(interval, maxPollMs);
+    await wake(ref, Math.min(covered && pushed() ? pushedInterval : interval, remaining));
+    interval = nextPollMs(interval, maxPollMs ?? MAX_POLL_MS);
+    pushedInterval = nextPollMs(pushedInterval, maxPollMs ?? PUSHED_MAX_POLL_MS);
   }
 }
 
@@ -92,6 +114,7 @@ export async function pollWait(
       () => store.getStatus(taskId),
       () => store.get(taskId),
       (_ref, ms) => watch.wait(ms),
+      () => watch.live === true,
       taskId,
       null,
       opts,
@@ -116,6 +139,11 @@ export async function pollWait(
  * id only became known from a probe, so that probe ran unwatched: the first
  * wake after the key resolves (or repoints) opens the watch and returns at once,
  * and the re-probe that follows is the one taken with the watch in place.
+ *
+ * The push never relaxes this wait's ceiling. It announces a task finishing,
+ * not a key being repointed: after a `replace` of a running task the key
+ * already names the new task while the old one, the one being watched, is still
+ * winding down. Only the poll finds that out.
  */
 export async function pollWaitByKey(
   store: TaskStore,
@@ -140,6 +168,7 @@ export async function pollWaitByKey(
       () => store.getStatusByKey(key),
       () => store.getByKey(key),
       wake,
+      () => false,
       key,
       key,
       opts,

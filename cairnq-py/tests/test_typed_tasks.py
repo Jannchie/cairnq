@@ -143,3 +143,11 @@ def test_call_is_declared_to_return_the_result_type_of_the_definition_it_is_give
     # call(str, ...) -> Any: a name carries no types.
     assert named["name"] is str
     assert named["return"] is Any
+
+    # The overloads are all a checker reads. A keyword one of them declares
+    # takes what the implementation takes, or a valid call is rejected:
+    # max_poll_ms=None was, once the implementation had learned to accept it.
+    actual = typing.get_type_hints(CairnQ.call)
+    for declared in (typed, named):
+        for keyword in ("timeout_ms", "poll_ms", "max_poll_ms"):
+            assert declared[keyword] == actual[keyword], keyword

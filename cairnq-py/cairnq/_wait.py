@@ -11,6 +11,11 @@ from .store.base import DoneWatch, TaskStore
 DEFAULT_WAIT_TIMEOUT_MS = 30_000
 DEFAULT_POLL_MS = 100
 MAX_POLL_MS = 500
+# The ceiling while the store is pushing the task's completion. The poll is then
+# only a guard against a push that never arrives — a listener connection that
+# died without saying so — and that is what this bounds: such a wait notices up
+# to this late, in exchange for a tenth of the reads.
+PUSHED_MAX_POLL_MS = 5_000
 _GROWTH = 1.5
 
 
@@ -28,12 +33,13 @@ async def _poll(
     probe: Callable[[], Awaitable[TaskRef | None]],
     read: Callable[[], Awaitable[Task | None]],
     wake: Callable[[TaskRef | None, int], Awaitable[None]],
+    pushed: Callable[[], bool],
     subject: str,
     key: str | None,
     *,
     timeout_ms: int,
     poll_ms: int = DEFAULT_POLL_MS,
-    max_poll_ms: int = MAX_POLL_MS,
+    max_poll_ms: int | None = None,
 ) -> Task:
     """Poll `probe` until it reports a terminal status, then return the full task
     via `read`; or raise once the timeout elapses.
@@ -55,10 +61,23 @@ async def _poll(
     is a round trip, and a task that finishes during it has already sent its one
     notification by the time the loop gets round to waiting — so both callers
     hand in a wake backed by a watch opened *before* the probe it follows (see
-    TaskStore.task_done_watch)."""
+    TaskStore.task_done_watch).
+
+    `pushed` says whether that push is live right now. While it is, and the
+    caller named no ceiling, the interval keeps growing past the usual one. Two
+    schedules run side by side rather than one interval being stretched and
+    clamped: a nap taken without the push is then exactly the nap this loop
+    would have taken had the push never existed. And a nap is only a pushed one
+    when the push was live before the probe as well as after it — a listener
+    that came up mid-read may have missed the completion the read did not see
+    either."""
     deadline = now_ms() + timeout_ms
     interval = poll_ms
+    pushed_interval = poll_ms
+    ceiling = MAX_POLL_MS if max_poll_ms is None else max_poll_ms
+    pushed_ceiling = PUSHED_MAX_POLL_MS if max_poll_ms is None else max_poll_ms
     while True:
+        covered = pushed()
         ref = await probe()
         remaining = deadline - now_ms()
         # The one full-read site: when the probe says finished, or on the
@@ -74,8 +93,10 @@ async def _poll(
                 task=task,
                 key=key,
             )
-        await wake(ref, min(interval, remaining))
-        interval = next_poll_ms(interval, max_poll_ms)
+        nap = pushed_interval if covered and pushed() else interval
+        await wake(ref, min(nap, remaining))
+        interval = next_poll_ms(interval, ceiling)
+        pushed_interval = next_poll_ms(pushed_interval, pushed_ceiling)
 
 
 async def poll_wait(
@@ -84,12 +105,15 @@ async def poll_wait(
     *,
     timeout_ms: int,
     poll_ms: int = DEFAULT_POLL_MS,
-    max_poll_ms: int = MAX_POLL_MS,
+    max_poll_ms: int | None = None,
 ) -> Task:
     """Poll the task's status until terminal or the timeout elapses. Returns the
     terminal Task (any status). Raises TaskTimeout, leaving the task running.
 
-    `poll_ms` is the *first* interval; it backs off towards `max_poll_ms`."""
+    `poll_ms` is the *first* interval; it backs off towards `max_poll_ms`. Left
+    as None, that ceiling is 500 — or 5000 while the store is pushing the task's
+    completion (Postgres with LISTEN up), where a poll only guards against a
+    lost push. Given, it is used as is, pushed or not."""
 
     watch = store.task_done_watch(task_id)
 
@@ -101,6 +125,9 @@ async def poll_wait(
             lambda: store.get_status(task_id),
             lambda: store.get(task_id),
             wake,
+            # A watch from a store written before `live` existed does not say;
+            # that reads as not pushed.
+            lambda: getattr(watch, "live", False) is True,
             task_id,
             None,
             timeout_ms=timeout_ms,
@@ -117,7 +144,7 @@ async def poll_wait_by_key(
     *,
     timeout_ms: int,
     poll_ms: int = DEFAULT_POLL_MS,
-    max_poll_ms: int = MAX_POLL_MS,
+    max_poll_ms: int | None = None,
 ) -> Task:
     """The same wait, following a key instead of an id.
 
@@ -133,7 +160,12 @@ async def poll_wait_by_key(
     id only became known from a probe, so that probe ran unwatched: the first
     wake after the key resolves (or repoints) opens the watch and returns at
     once, and the re-probe that follows is the one taken with the watch in
-    place."""
+    place.
+
+    The push never relaxes this wait's ceiling. It announces a task finishing,
+    not a key being repointed: after a `replace` of a running task the key
+    already names the new task while the old one, the one being watched, is
+    still winding down. Only the poll finds that out."""
     watched: tuple[str, DoneWatch] | None = None
 
     async def wake(ref: TaskRef | None, ms: int) -> None:
@@ -153,6 +185,7 @@ async def poll_wait_by_key(
             lambda: store.get_status_by_key(key),
             lambda: store.get_by_key(key),
             wake,
+            lambda: False,
             key,
             key,
             timeout_ms=timeout_ms,

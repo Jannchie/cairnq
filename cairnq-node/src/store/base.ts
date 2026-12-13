@@ -175,6 +175,11 @@ export interface DoneWatch {
   wait(timeoutMs: number): Promise<void>;
   /** Stop watching. Required: a watch holds a registration until closed. */
   close(): void;
+  /** Whether a push channel is delivering this task's completion right now.
+   * `wait` backs off further between reads while it is, so say `true` only
+   * when a completion will cut `wait` short. Optional: a watch that does not
+   * say is one that is not pushed. */
+  readonly live?: boolean;
 }
 
 /** The queue a submit lands on when it names none. Owned here, where the
@@ -470,7 +475,11 @@ export abstract class TaskStore {
    * no push channel there is nothing to miss, and this is the plain sleep.
    */
   taskDoneWatch(taskId: string): DoneWatch {
-    return { wait: (timeoutMs) => this.taskDoneWake(taskId, timeoutMs), close: () => {} };
+    return {
+      wait: (timeoutMs) => this.taskDoneWake(taskId, timeoutMs),
+      close: () => {},
+      live: false,
+    };
   }
 
   // --------------------------------------------------------------- internals
