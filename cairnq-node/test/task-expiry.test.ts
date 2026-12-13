@@ -88,6 +88,8 @@ describeBackends("task expiry and conditional cancel", (backend) => {
 
     let id!: string;
     await worker.background(async () => {
+      // Connection setup must not consume the task's start deadline.
+      await client.call("probe", {}, { pollMs: 10 });
       id = (await client.submit("slow", {}, { expiresInMs: 500 })).id;
       await waitFor(() => started, 5_000);
       await sleep(600);
@@ -213,7 +215,9 @@ describeBackends("task expiry and conditional cancel", (backend) => {
     });
 
     let timeout!: TaskTimeout;
+    worker.task("probe", async () => ({}));
     await worker.background(async () => {
+      await client.call("probe", {}, { pollMs: 10 });
       const err = await client
         .call("slow", {}, { timeoutMs: 200, pollMs: 10, cancelOnTimeout: true })
         .then(
