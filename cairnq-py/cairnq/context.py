@@ -386,6 +386,7 @@ class TaskContext:
         self._require_lease()
         return await self._store.submit(
             name=task_name(name),
+            require_same_name=isinstance(name, TaskDef),
             payload=payload,
             parent_id=self._task.id,
             root_id=self._task.root_id,

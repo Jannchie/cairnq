@@ -154,6 +154,7 @@ class CairnQ:
         started again. Counted from submit, so it must exceed `delay_ms`."""
         return await self._store.submit(
             name=task_name(name),
+            require_same_name=isinstance(name, TaskDef),
             payload=payload,
             key=key,
             queue=queue,

@@ -47,11 +47,16 @@ class CairnQError(Exception):
 
 
 class AlreadyExists(CairnQError):
-    """submit with conflict=reject hit an existing key."""
+    """The key exists and reuse was rejected or would violate a task definition."""
 
-    def __init__(self, key: str):
+    def __init__(
+        self, key: str, *, actual: str | None = None, expected: str | None = None
+    ) -> None:
         self.key = key
-        super().__init__(f"task with key {key!r} already exists")
+        message = f"task with key {key!r} already exists"
+        if actual is not None and expected is not None:
+            message = f"task with key {key!r} has name {actual!r}, expected {expected!r}"
+        super().__init__(message)
 
 
 class QueueFull(CairnQError):

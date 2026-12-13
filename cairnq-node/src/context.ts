@@ -4,7 +4,7 @@ import { cancelRequested, type Task } from "./models.js";
 import type { SubmitOptions } from "./client.js";
 import type { TaskStore } from "./store/base.js";
 import type { PgSession } from "./store/pg-executor.js";
-import { type TaskDef, taskName } from "./task.js";
+import { type TaskArgs, type TaskDef, type TaskInput, taskName } from "./task.js";
 import { pollWait } from "./wait.js";
 import { explainTimeout } from "./presence.js";
 
@@ -348,17 +348,20 @@ export class TaskContext {
    * created again by that retry. Creating work is the one side effect cairnq can
    * actually stop a zombie handler from repeating.
    */
-  submit(name: string, payload?: unknown, opts?: SubmitOptions): Promise<Task>;
-  submit<P, R>(task: TaskDef<P, R>, payload?: P, opts?: SubmitOptions): Promise<Task<P, R>>;
+  submit<P = any, R = any>(
+    task: TaskInput<P, R>,
+    ...args: TaskArgs<P, SubmitOptions>
+  ): Promise<Task<P, R>>;
   async submit(task: string | TaskDef, payload?: unknown, opts: SubmitOptions = {}): Promise<Task> {
     this.requireLease();
     return this.store.submit({
-      name: taskName(task),
       payload,
       parentId: this.task.id,
       rootId: this.task.root_id,
       correlationId: this.task.correlation_id,
       ...opts,
+      name: taskName(task),
+      requireSameName: typeof task !== "string",
     });
   }
 

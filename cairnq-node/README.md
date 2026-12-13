@@ -92,7 +92,12 @@ else if (done.status === "failed") log(done.error.code, done.error.message); // 
 `"succeeded"`, and `error` is an `ErrorEnvelope` when it is `"failed"`. Reading by
 id or key, name the types yourself: `tasks.get<In, Out>(id)`.
 
-Opt-in: every API still accepts a plain name string (cross-language callers use it).
+You can omit the payload when its type accepts `{}`, `undefined` or `null`.
+The store uses `{}` for omitted and nullish payloads.
+
+With a task definition, `submit`, `call` and `ctx.submit` throw `AlreadyExists`
+if `reuse` or `reuse-succeeded` would return a different task name. The error
+identifies the key and both names. Plain string calls still reuse by key alone.
 
 ## Running it in production
 

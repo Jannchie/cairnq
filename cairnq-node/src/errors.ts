@@ -49,8 +49,12 @@ export class CairnQError extends Error {
 }
 
 export class AlreadyExists extends CairnQError {
-  constructor(public key: string) {
-    super(`task with key ${key} already exists`);
+  constructor(public key: string, mismatch?: { actual: string; expected: string }) {
+    super(
+      mismatch
+        ? `task with key ${key} has name ${mismatch.actual}, expected ${mismatch.expected}`
+        : `task with key ${key} already exists`,
+    );
     this.name = "AlreadyExists";
   }
 }

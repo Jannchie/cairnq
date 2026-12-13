@@ -412,6 +412,14 @@ execution. On `submit` with a `key`, inside one transaction:
 - `replace` — cancel the existing task if it is still live, insert a new one,
   repoint the key.
 
+When a caller supplies a **task definition** (`TaskDef`), both SDKs MUST
+check the recorded task's name inside the transaction before returning it
+under `reuse` or `reuse-succeeded`. A mismatch raises `AlreadyExists` with
+the key, recorded name and expected name. The task and key stay unchanged.
+This applies to `submit`, `call` and child submissions. A plain string
+keeps key-only reuse. The check applies only when returning an existing
+task, so it does not prevent `replace` or insertion after a terminal failure.
+
 **A strategy that declines the recorded task repoints the key**, and the write
 that follows is identical for all three: insert, `upsert_key`. Only a *live*
 task is cancelled on the way — a terminal one has nothing to stop, and
@@ -1144,7 +1152,8 @@ CairnQ targets same-host coordination. Know the edges:
 
   The gate is passed only by a submit that inserts a row. A keyed submit resolves
   its key first (the status-only read) and skips the gate when `reuse` /
-  `reuse-succeeded` will hand back the recorded task or `reject` will raise:
+  `reuse-succeeded` would reuse the recorded task (subject to the name check
+  under the lock) or `reject` will raise:
   de-duplicated work adds no depth, so a full queue has nothing to push back on.
   That lookup is a hint taken outside the key's lock; if the recorded task
   finishes or is purged before the transaction re-reads it, the insert that

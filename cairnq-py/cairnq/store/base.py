@@ -421,6 +421,7 @@ class TaskStore(ABC):
         self,
         *,
         name: str,
+        require_same_name: bool = False,
         payload: dict[str, Any] | None = None,
         queue: str = "default",
         key: str | None = None,
@@ -520,6 +521,8 @@ class TaskStore(ABC):
                         raise AlreadyExists(key)
                     doomed = rows[0]["cancel_requested_at_ms"] is not None
                     if _reusable(conflict, rows[0]["status"], doomed):
+                        if require_same_name and rows[0]["name"] != name:
+                            raise AlreadyExists(key, actual=rows[0]["name"], expected=name)
                         return self._to_task(rows[0])
                     # The strategy declined the recorded task, so the key repoints
                     # to the fresh one inserted below. Cancel only what is still
